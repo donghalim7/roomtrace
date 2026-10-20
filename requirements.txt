@@ -1,0 +1,15 @@
+# tested with Python 3.11, CUDA 12.4
+torch==2.6.0
+diffusers @ git+https://github.com/huggingface/diffusers@e04f0c5f24392fcd34b32d18d0ce03668f9bcd50
+transformers==5.20.1
+accelerate==1.15.0
+huggingface_hub==2.2.0
+safetensors==0.8.0
+sentencepiece==0.2.2
+protobuf==7.36.2
+pillow==12.3.0
+numpy==2.4.6
+gradio==6.30.0
+gradio_client==2.7.2
+# tools/ only
+playwright==1.64.0
