@@ -3,7 +3,7 @@
 GPU 0: FLUX 3 Image Klein. GPU 1: its prompt upsampler (pup) + Qwen3.5-9B as the profile LLM (both fit in 48 GB).
 Run on a 2-GPU node:  python app/app.py --port 7860 [--share --auth user:password]
 """
-import argparse, json, re, time
+import argparse, json, os, re, time
 from pathlib import Path
 
 import gradio as gr
@@ -19,12 +19,44 @@ SCAFFOLD = ("Reference images follow in attachment order: ref_image_0, ref_image
             "Decide the edit, imagine the target image, and output the annotation record.")
 # The next round asks the first axis of this object not yet in the profile (computed here, not by the LLM).
 AXES = ["material", "color", "form", "style"]
+# Light sources get a "lighting" axis first; that edit relights the whole room (relight()), not just the box.
+# A lamp lights only its surroundings (falloff); room lighting (ceiling, overall, ambient) relights the whole room.
+LIGHT_OBJ = re.compile(r"\b(lamp|light|lights|lighting|chandelier|sconce|pendant|bulb|lantern|room|ceiling)\b", re.I)
+ROOM_LIGHT = re.compile(r"\b(room|ceiling|overhead|chandelier|ambient|lighting)\b", re.I)
+# a lamp cannot change the time of day; these words are dropped from lamp options
+TIME_WORDS = re.compile(r"\s*\b(in the |at )?(evening|night|nighttime|morning|sunset|sunrise|dusk|dawn|daytime|afternoon)\b", re.I)
+
+
+def axes_for(obj):
+    return (["lighting"] + AXES) if LIGHT_OBJ.search(obj) else AXES
+
+
+def is_room_light(obj):
+    return bool(ROOM_LIGHT.search(obj))
+
+
 FALLBACK = {
+    "lighting": ("warm, dim amber light", "bright, cool white light"),
     "material": ("light natural oak", "dark walnut wood"),
     "color": ("warm cream and beige tones", "cool grey and white tones"),
     "form": ("slim, minimal shape", "bulky, upholstered shape"),
     "style": ("modern Scandinavian style", "vintage style"),
 }
+# ROOMTRACE_SHADOWS=0 restores the old box-only composite; ROOMTRACE_RELIGHT=transfer moves only the low-frequency
+# light of a room relight onto the original (keeps detail, but dulls the window); raw (default) keeps the model's image.
+SHADOWS = os.environ.get("ROOMTRACE_SHADOWS", "1") != "0"
+RELIGHT = os.environ.get("ROOMTRACE_RELIGHT", "raw")
+# Study log: one JSON line per event (outputs/study_logs/<condition>_<participant>_<start>.jsonl), set in __main__.
+LOG = {"path": None}
+
+
+def log_event(kind, **kw):
+    if LOG["path"] is None:
+        return
+    with open(LOG["path"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({"t": round(time.time(), 2), "event": kind, **kw}, ensure_ascii=False) + "\n")
+
+
 COLS = ["object", "attribute", "value", "stance", "confidence", "evidence"]
 M = {}
 
@@ -69,6 +101,8 @@ def json_of(text):
 def propose_pair(crop, obj, axis, profile):
     sys_p = ("You design A/B comparisons for an interior-taste app. Given a crop of one object, propose two "
              "clearly different options that differ ONLY in the given attribute and suit the room. "
+             "For the attribute 'lighting', describe only the light the object gives off (brightness, colour temperature); "
+             "never mention a time of day. "
              'Output only JSON: {"A": short phrase, "B": short phrase}.')
     liked = [f"{r['attribute']}: {r['value']} ({r['stance']})" for r in profile if r["object"] == obj]
     text = f"Object: {obj}. Attribute to vary: {axis}. Already decided for this object: {liked or 'nothing'}."
@@ -84,9 +118,11 @@ COMPLAINTS = ["(nothing specific)", "looks too heavy", "too dark", "too plain", 
 
 def interpret_pair(crop, obj, complaint, profile):
     """Two different readings of a vague complaint, each changing ONE different attribute of the object."""
+    attrs = (INTERP_ATTRS + ["lighting"]) if LIGHT_OBJ.search(obj) else INTERP_ATTRS
     sys_p = ("You help a non-expert redesign one object in their room. The user gave a vague complaint. "
              "Propose two DIFFERENT interpretations of what could fix it, each changing exactly one attribute "
-             f"of the object, and the two must use different attributes from {INTERP_ATTRS}. "
+             f"of the object, and the two must use different attributes from {attrs}. "
+             "'lighting' means only the light the object gives off (brightness, colour temperature), never a time of day. "
              'Output only JSON: {"A": {"attribute": ..., "change": short phrase}, "B": {"attribute": ..., "change": short phrase}}.')
     learned = [f"'{r['attribute'][7:]}' meant {r['value']}" for r in profile if r["attribute"].startswith("means: ")]
     text = (f"Object: {obj}. Complaint: \"{complaint}\". "
@@ -94,7 +130,7 @@ def interpret_pair(crop, obj, complaint, profile):
     j = json_of(chat(M["llm_proc"], M["llm"], sys_p, [{"type": "image", "image": crop}, {"type": "text", "text": text}], 160))
     try:
         a, b = j["A"], j["B"]
-        if a["attribute"] in INTERP_ATTRS and b["attribute"] in INTERP_ATTRS and a["attribute"] != b["attribute"]:
+        if a["attribute"] in attrs and b["attribute"] in attrs and a["attribute"] != b["attribute"]:
             return (a["attribute"], str(a["change"])), (b["attribute"], str(b["change"])), "llm"
     except (TypeError, KeyError):
         pass
@@ -149,10 +185,11 @@ def context_crop(u, W, H, factor=2.5, min_side=320):
     return x0, y0, x0 + cw, y0 + ch
 
 
-def edit_region(base, box_px, obj, option, attribute="", hint=""):
+def zoomed_edit(base, box_px, obj, option, attribute="", hint="", shadows=True):
     """Edit only the marked object, zoomed in: crop around it, upscale so the object is large for the model,
-    edit, scale back and paste. A size change gets a scaled target box (anchored at the bottom centre).
-    Pixels outside the union of source and target boxes are restored from base."""
+    edit, scale back. A size change gets a scaled target box (anchored at the bottom centre).
+    Returns (gen, u, crop): the full-size image with the edited crop pasted in (not yet composited),
+    the union u of source and target boxes, and the crop rectangle."""
     W, H = base.size
     x1, y1, x2, y2 = box_px
     s = size_scale(attribute, f"{option} {hint}")
@@ -169,15 +206,147 @@ def edit_region(base, box_px, obj, option, attribute="", hint=""):
     src, tgt = rel(x1, y1, x2, y2), rel(t1, t_top, t2, t_bot)
     rows = bbox.to_canvas([{"id": "obj_1", "from": "ref_image_0", "src_bbox": src, "tgt_bbox": tgt, "desc": ""}])
     keep = "Keep its position and size." if s == 1.0 else "Resize it to fill its target box; keep it standing in the same place."
-    instr = f"Change the {obj} <obj_1> to: {option}. {keep} Everything else stays identical to the source."
+    if shadows:
+        rest = ("Update the shadows, reflections and contact shading it casts on the floor, walls and nearby objects "
+                "to match the new object under the same light. Everything else stays identical to the source.")
+    else:
+        rest = "Everything else stays identical to the source."
+    instr = f"Change the {obj} <obj_1> to: {option}. {keep} {rest}"
     out = M["pipe"](prompt=caption_for(instr, rows, zimg), image=zimg,
                     generator=torch.Generator().manual_seed(SEED), output="images")[0]
     gen = base.copy()
     gen.paste(out.resize((cw, ch), Image.LANCZOS), (c0x, c0y))
+    return gen, u, (c0x, c0y, c1x, c1y)
+
+
+def box_composite(gen, base, u):
+    """Old behaviour: keep the union box plus a 15% pad, restore everything else (cuts shadows)."""
+    W, H = base.size
     pad = int(max(12, 0.15 * max(u[2] - u[0], u[3] - u[1])))
     mask = Image.new("L", (W, H), 0)
     mask.paste(255, (max(0, int(u[0]) - pad), max(0, int(u[1]) - pad), min(W, int(u[2]) + pad), min(H, int(u[3]) + pad)))
     return Image.composite(gen, base, mask.filter(ImageFilter.GaussianBlur(max(6, pad // 2))))
+
+
+def changed_mask(gen, base, u, crop, thresh=20.0, step=9, max_iter=80):
+    """Pixels that changed and are connected to the edited object: shadows and reflections stay, unrelated drift
+    elsewhere in the crop is restored. Morphological reconstruction from the (padded) object box inside the
+    blurred difference map, limited to the crop, then closed and feathered. Returns an L-mode mask."""
+    import numpy as np
+    W, H = base.size
+    d = np.abs(np.asarray(gen, np.float32) - np.asarray(base, np.float32)).mean(-1)
+    d = np.asarray(Image.fromarray(np.clip(d, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(3)), np.float32)
+    pad = int(max(12, 0.15 * max(u[2] - u[0], u[3] - u[1])))
+    seed = np.zeros((H, W), bool)
+    seed[max(0, int(u[1]) - pad):min(H, int(u[3]) + pad), max(0, int(u[0]) - pad):min(W, int(u[2]) + pad)] = True
+    allowed = np.zeros((H, W), bool)
+    allowed[crop[1]:crop[3], crop[0]:crop[2]] = True
+    allowed &= (d > thresh) | seed
+    region = seed & allowed
+    for _ in range(max_iter):
+        grown = np.asarray(Image.fromarray(region.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(step))) > 0
+        grown &= allowed
+        if (grown == region).all():
+            break
+        region = grown
+    m = Image.fromarray(region.astype(np.uint8) * 255)
+    m = m.filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.MinFilter(15))   # close small holes
+    return m.filter(ImageFilter.GaussianBlur(6))
+
+
+def edit_region(base, box_px, obj, option, attribute="", hint=""):
+    """One object edit. 'lighting' relights the whole room; everything else is a zoomed local edit whose
+    shadows and reflections are kept (changed-pixel mask) while unrelated pixels are restored from base."""
+    if attribute == "lighting":
+        return relight(base, box_px, obj, option) if is_room_light(obj) else lamp_light(base, box_px, obj, option)
+    gen, u, crop = zoomed_edit(base, box_px, obj, option, attribute, hint, shadows=SHADOWS)
+    if not SHADOWS:
+        return box_composite(gen, base, u)
+    return Image.composite(gen, base, changed_mask(gen, base, u, crop))
+
+
+def relight_raw(base, box_px, obj, option):
+    """Whole-image edit: the light source changes and the room is relit by it."""
+    W, H = base.size
+    x1, y1, x2, y2 = box_px
+    b = [y1 / H, x1 / W, y2 / H, x2 / W]
+    rows = bbox.to_canvas([{"id": "obj_1", "from": "ref_image_0", "src_bbox": b, "tgt_bbox": b, "desc": ""}])
+    instr = (f"Change the {obj} <obj_1> so the room is lit by {option}. Relight the whole room to match: walls, "
+             "floor, furniture, highlights and shadows all change consistently. Keep every object, the layout and "
+             "the camera unchanged; only the lighting changes.")
+    img = base.resize((round(W / 32) * 32, round(H / 32) * 32), Image.LANCZOS)
+    out = M["pipe"](prompt=caption_for(instr, rows, img), image=img,
+                    generator=torch.Generator().manual_seed(SEED), output="images")[0]
+    return out.resize((W, H), Image.LANCZOS)
+
+
+def transfer_light(gen, base, box_px, radius=None):
+    """Keep base's detail and layout, take gen's low-frequency illumination: base * blur(gen) / blur(base).
+    The light source itself (padded box) is taken from gen."""
+    import numpy as np
+    W, H = base.size
+    r = radius or max(W, H) / 64
+    gb = np.asarray(gen.filter(ImageFilter.GaussianBlur(r)), np.float32)
+    bb = np.asarray(base.filter(ImageFilter.GaussianBlur(r)), np.float32)
+    ratio = np.clip((gb + 4) / (bb + 4), 0.2, 4.0)
+    out = Image.fromarray(np.clip(np.asarray(base, np.float32) * ratio, 0, 255).astype(np.uint8))
+    x1, y1, x2, y2 = box_px
+    pad = int(max(8, 0.2 * max(x2 - x1, y2 - y1)))
+    mask = Image.new("L", (W, H), 0)
+    mask.paste(255, (max(0, x1 - pad), max(0, y1 - pad), min(W, x2 + pad), min(H, y2 + pad)))
+    return Image.composite(gen, out, mask.filter(ImageFilter.GaussianBlur(pad / 2)))
+
+
+def direct_edit(base, instruction):
+    """Baseline (direct prompting): the user's sentence on the whole image through the model's standard i2i
+    upsampler. No box, zoom, mask, relight transfer or shadow instruction; nothing is restored."""
+    W, H = base.size
+    img = base.resize((round(W / 32) * 32, round(H / 32) * 32), Image.LANCZOS)
+    text = ("Reference images follow in order (the first image, the second image, ...).\n"
+            f"User request: {instruction}\nOutput the caption.")
+    cap = chat(M["pup_proc"], M["pup"], M["sp"]["i2i"], [{"type": "image", "image": img}, {"type": "text", "text": text}], 3584)
+    out = M["pipe"](prompt=cap, image=img, generator=torch.Generator().manual_seed(SEED), output="images")[0]
+    return out.resize((W, H), Image.LANCZOS)
+
+
+def lamp_falloff(box_px, size, radius):
+    """1 inside the lamp box, smoothly falling to 0 at `radius` px from it (a light pool, not a room change)."""
+    import numpy as np
+    W, H = size
+    x1, y1, x2, y2 = box_px
+    xs, ys = np.arange(W)[None, :], np.arange(H)[:, None]
+    dx = np.maximum(0, np.maximum(x1 - xs, xs - x2)); dy = np.maximum(0, np.maximum(y1 - ys, ys - y2))
+    d = np.sqrt(dx ** 2 + dy ** 2) / radius
+    w = np.clip(1 - d, 0, 1) ** 2 * (3 - 2 * np.clip(1 - d, 0, 1))   # smoothstep
+    return Image.fromarray((w * 255).astype(np.uint8))
+
+
+def lamp_light(base, box_px, obj, option, return_parts=False):
+    """A lamp's light changes the lamp and the nearby surfaces only, fading with distance; daylight, window and the
+    rest of the room stay. Generated on the whole image (a zoomed crop wide enough for the light pool shrank the
+    lamp and the model switched it off), then composited with a distance falloff around the lamp."""
+    option = TIME_WORDS.sub("", option).strip(" ,") or option
+    W, H = base.size
+    x1, y1, x2, y2 = box_px
+    radius = min(400, max(120, 3 * max(x2 - x1, y2 - y1)))
+    b = [y1 / H, x1 / W, y2 / H, x2 / W]
+    rows = bbox.to_canvas([{"id": "obj_1", "from": "ref_image_0", "src_bbox": b, "tgt_bbox": b, "desc": ""}])
+    instr = (f"The {obj} <obj_1> stays switched on and now gives off {option}. Its light falls on the surfaces "
+             "right around it and fades with distance. Do not change the daylight, the window, the time of day, "
+             "the furniture or anything else.")
+    img = base.resize((round(W / 32) * 32, round(H / 32) * 32), Image.LANCZOS)
+    out = M["pipe"](prompt=caption_for(instr, rows, img), image=img,
+                    generator=torch.Generator().manual_seed(SEED), output="images")[0]
+    gen = out.resize((W, H), Image.LANCZOS)
+    mask = lamp_falloff(box_px, (W, H), radius)
+    res = Image.composite(gen, base, mask)
+    return (res, gen, mask) if return_parts else res
+
+
+def relight(base, box_px, obj, option):
+    """Room lighting (ceiling light, overall light, time of day): the whole room is relit."""
+    gen = relight_raw(base, box_px, obj, option)
+    return gen if RELIGHT == "raw" else transfer_light(gen, base, box_px)
 
 
 # ---------------------------------------------------------------- UI logic
@@ -216,10 +385,12 @@ def generate(base, ed, obj, chip, words, profile):
         b = edit_region(base, box_px, obj, ch_b, att_b, complaint)
         info = (f"Two readings of **“{complaint}”** for the **{obj}**.  A ({att_a}): *{ch_a}*  ·  "
                 f"B ({att_b}): *{ch_b}*  ({'profile LLM' if src == 'llm' else 'fallback'}, {time.time() - t:.0f} s)")
+        log_event("generate", obj=obj, mode="interpret", complaint=complaint, box=box_px,
+                  A=[att_a, ch_a], B=[att_b, ch_b], source=src, latency_s=round(time.time() - t, 1))
         return a, b, {"obj": obj, "mode": "interpret", "complaint": complaint, "attrs": [att_a, att_b],
                       "changes": [ch_a, ch_b]}, info
     done = {r["attribute"] for r in profile if r["object"] == obj}
-    axis = next((a for a in AXES if a not in done), None)
+    axis = next((a for a in axes_for(obj) if a not in done), None)
     if axis is None:
         raise gr.Error(f"All attributes of the {obj} are decided. Circle another object.")
     t = time.time()
@@ -228,6 +399,8 @@ def generate(base, ed, obj, chip, words, profile):
     b = edit_region(base, box_px, obj, opt_b, axis)
     info = (f"This round varies the **{axis}** of the **{obj}**.  A: *{opt_a}*  ·  B: *{opt_b}*  "
             f"({'proposed by the profile LLM' if src == 'llm' else 'fallback options'}, {time.time() - t:.0f} s)")
+    log_event("generate", obj=obj, mode="axis", axis=axis, box=box_px, A=opt_a, B=opt_b, source=src,
+              latency_s=round(time.time() - t, 1))
     return a, b, {"obj": obj, "mode": "axis", "axis": axis}, info
 
 
@@ -259,6 +432,7 @@ def choose(which, note, a, b, pending, profile, base):
         base = a
     elif which == "B":
         base = b
+    log_event("choose", obj=obj, choice=choice, note=note or "", recorded=item)
     return profile, to_rows(profile), base, base, [], None, None, {}, "", \
         f"Recorded: {item['object']} / {item['attribute']} → {item['value']} ({item['stance']}, {item['confidence']})"
 
@@ -290,7 +464,7 @@ with gr.Blocks(title="RoomTrace demo") as demo:
                                     eraser=gr.Eraser(default_size=24))
             status = gr.Markdown("Drag over the object you want to change (a rough circle is enough).")
             with gr.Row():
-                obj = gr.Textbox(label="Object in the box", placeholder="e.g. bed, chair, rug", scale=3)
+                obj = gr.Textbox(label="Object in the box", placeholder="e.g. bed, chair, desk lamp, or 'room lighting'", scale=3)
                 go = gr.Button("Generate A / B", variant="primary", scale=1)
             chip = gr.Radio(COMPLAINTS, value=COMPLAINTS[0], label="What bothers you about it? (optional)")
             words = gr.Textbox(label="…or in your own words (optional)", placeholder="e.g. it feels cramped")
@@ -313,14 +487,67 @@ with gr.Blocks(title="RoomTrace demo") as demo:
                   [profile, prof, base, canvas, pts, img_a, img_b, pending, note, last])
     prof.input(edit_profile, [prof], [profile])
 
+# ---------------------------------------------------------------- baseline condition (direct prompting)
+def bl_generate(cur, instr):
+    if not (instr or "").strip():
+        raise gr.Error("Describe the change you want first.")
+    t = time.time()
+    out = direct_edit(cur, instr.strip())
+    log_event("generate", instruction=instr.strip(), latency_s=round(time.time() - t, 1))
+    return out, f"Generated in {time.time() - t:.0f} s. Keep it or discard it."
+
+
+def bl_keep(cur, cand, hist):
+    if cand is None:
+        raise gr.Error("Generate an image first.")
+    log_event("keep")
+    return cand, cand, hist + [cur], None, "", "Kept. The result is now your room."
+
+
+def bl_discard():
+    log_event("discard")
+    return None, "Discarded."
+
+
+def bl_undo(cur, hist):
+    if not hist:
+        raise gr.Error("Nothing to undo.")
+    log_event("undo")
+    return hist[-1], hist[-1], hist[:-1], "Undone."
+
+
+with gr.Blocks(title="Room editor") as baseline_demo:
+    gr.Markdown("## Room editor\nDescribe in your own words what you want to change in the room, then keep or discard the result.")
+    b_cur, b_hist = gr.State(START), gr.State([])
+    with gr.Row():
+        b_view = gr.Image(value=START, label="Current room", type="pil", interactive=False)
+        b_cand = gr.Image(label="Result", type="pil", interactive=False)
+    with gr.Row():
+        b_instr = gr.Textbox(label="What should change?", placeholder="e.g. make the chair look lighter", scale=4)
+        b_go = gr.Button("Generate", variant="primary", scale=1)
+    with gr.Row():
+        b_keep, b_drop, b_undo = gr.Button("Keep this"), gr.Button("Discard"), gr.Button("Undo last keep")
+    b_info = gr.Markdown()
+    b_go.click(bl_generate, [b_cur, b_instr], [b_cand, b_info])
+    b_keep.click(bl_keep, [b_cur, b_cand, b_hist], [b_cur, b_view, b_hist, b_cand, b_instr, b_info])
+    b_drop.click(bl_discard, [], [b_cand, b_info])
+    b_undo.click(bl_undo, [b_cur, b_hist], [b_cur, b_view, b_hist, b_info])
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--port", type=int, default=7860)
+    ap.add_argument("--baseline", action="store_true", help="study baseline: free-text whole-image editing (direct prompting)")
+    ap.add_argument("--participant", default="anon", help="participant id for the study log")
     ap.add_argument("--share", action="store_true", help="public *.gradio.live link (always with --auth)")
     ap.add_argument("--auth", help="user:password required to open the demo")
     args = ap.parse_args()
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
     if args.share and not auth:
         raise SystemExit("--share needs --auth user:password")
+    cond = "baseline" if args.baseline else "roomtrace"
+    (ROOT / "outputs" / "study_logs").mkdir(parents=True, exist_ok=True)
+    LOG["path"] = ROOT / "outputs" / "study_logs" / f"{cond}_{args.participant}_{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+    print(f"[{cond}] study log: {LOG['path']}", flush=True)
     load_models()
-    demo.queue(default_concurrency_limit=1).launch(server_name="0.0.0.0", server_port=args.port,
+    log_event("start", condition=cond, participant=args.participant)
+    (baseline_demo if args.baseline else demo).queue(default_concurrency_limit=1).launch(server_name="0.0.0.0", server_port=args.port,
                                                     share=args.share, auth=auth)

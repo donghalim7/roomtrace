@@ -1,5 +1,6 @@
 # tested with Python 3.11, CUDA 12.4
 torch==2.6.0
+torchvision==0.21.0   # Qwen3.5 processors import it
 diffusers @ git+https://github.com/huggingface/diffusers@e04f0c5f24392fcd34b32d18d0ce03668f9bcd50
 transformers==5.20.1
 accelerate==1.15.0

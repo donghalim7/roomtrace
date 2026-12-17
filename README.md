@@ -16,11 +16,13 @@ experiments/
   run_tests.py        whole-image feasibility tests (structure, attribute isolation, carryover, latency)
   run_bbox.py         region edits with outside-pixel restore
   run_profile_llm.py  profile-LLM JSON test (upsampler vs. base Qwen3.5-9B)
+  run_relight_shadow.py  lamp / room lighting and shadow-aware edits vs. old and direct-prompting baseline (2 GPUs)
   REPORT.md           results
 tools/
   e2e_demo.py         headless-browser round trip against a running demo
   capture_demo.py     high-DPI screenshots of two demo rounds
   api_check.py        call /generate through gradio_client and save A/B
+scripts/slurm/        kakao cluster submission (bundle-sbatch): submit.sh, env.sh, sbatch_*.sh
 assets/room.jpg       example room photo
 docs/images/          result figures
 ```
@@ -58,6 +60,15 @@ srun --jobid=<JOBID> --overlap python app/app.py --port 7860
 srun --jobid=<JOBID> --overlap python app/app.py --port 7860 --share --auth user:password
 ```
 
+On the kakao cluster, plain `sbatch` is rejected; submit through `bundle-sbatch` with the wrapper (wckey, `debug` partition, 3 h, long job name):
+
+```bash
+scripts/slurm/submit.sh app [--share --auth user:password]   # 2 GPUs; log path printed, tunnel hint inside
+scripts/slurm/submit.sh exp [tests bbox pup qwen]            # 1 GPU; default runs all four in order
+```
+
+Do not set `MODEL_OUTPUT_DIR` yourself: `bundle-sbatch` sets it to `<bundle>/code-output` and refuses a submission that already has it. Logs go to `<bundle>/logs/slurm.out`. The jobs use the conda env `roomtrace` (or `ROOMTRACE_PYTHON=/path/to/python`) and read the HF token from `HF_TOKEN_FILE`.
+
 Use: circle or paint over one object, type its name, optionally pick or type a complaint, press **Generate A / B** (about 50–90 s), then choose. After a choice, wait until the editor stops showing "processing" before drawing the next circle.
 
 Experiments (one GPU each is enough; run `run_tests.py` before `run_profile_llm.py`):
@@ -74,5 +85,6 @@ Outputs go to `outputs/` (git-ignored).
 ## Known issues
 
 - After choosing A or B the editor reloads for ~10 s; strokes drawn during that time are lost.
-- Restoring pixels outside the region can cut the shadow of an object that grows.
+- Object edits keep changed pixels connected to the object (shadows, a grown plant); in two of three test cases the model added no new shadow outside the box.
+- Lamp lighting is applied only around the lamp; type 'room lighting' or 'ceiling light' as the object to relight the whole room.
 - When stopping the app through `srun`, check that no `app.py` process is left on the GPU node.
