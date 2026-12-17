@@ -6,7 +6,7 @@ commands; every command saves a screenshot and the relevant images, and prints a
   python tools/sim_driver.py do open tool=b room=room2 p=P01
   python tools/sim_driver.py do circle x1=440 y1=260 x2=560 y2=430          # box in 1024x576 room pixels; drawn as a loop
   python tools/sim_driver.py do generate obj=chair words="looks too heavy"   # Tool B
-  python tools/sim_driver.py do choose which=A note="..."                    # Tool B: A | B | N (neither)
+  python tools/sim_driver.py do choose which=1 note="..."                    # Tool B: 1 | 2 | N (neither)
   python tools/sim_driver.py do instruct text="make the chair lighter"       # Tool A
   python tools/sim_driver.py do keep n=1 | discard | undo                    # Tool A
   python tools/sim_driver.py do look                                         # current room, page text
@@ -118,23 +118,23 @@ def serve(url, out, port):
             page.mouse.up(); page.wait_for_timeout(800)
         elif cmd == "generate":
             page.get_by_label("Object in the box").fill(a.get("obj", ""))
-            if a.get("chip"):
-                page.get_by_label(a["chip"]).check()
-            page.get_by_label("…or in your own words (optional)").fill(a.get("words", ""))
+            chip = a.get("chip") or "(nothing specific)"
+            page.get_by_label(chip, exact=True).check()
+            page.get_by_placeholder("e.g. it feels cramped").fill(a.get("words", ""))
             before = text("info"); t = time.time()
-            page.get_by_role("button", name="Generate A / B").click()
+            page.get_by_role("button", name="Generate two options").click()
             r["error"] = wait_change("info", before, done=r"(for|of) the ")
             r["wait_s"] = round(time.time() - t, 1)
             if not r["error"]:
                 page.wait_for_timeout(1500)
-                r["A"], r["B"] = save_img("img_a", "A"), save_img("img_b", "B")
+                r["option1"], r["option2"] = save_img("img_a", "option1"), save_img("img_b", "option2")
             r["info"] = text("info")
         elif cmd == "choose":
             if a.get("note"):
                 page.get_by_label("Anything else? (optional)").fill(a["note"])
-            which = a.get("which", "A").upper()
+            which = {"A": "1", "B": "2"}.get(a.get("which", "1").upper(), a.get("which", "1").upper())
             before = text("last")
-            page.get_by_role("button", name={"A": "I prefer A", "B": "I prefer B"}.get(which, "Neither"), exact=True).click()
+            page.get_by_role("button", name={"1": "I prefer option 1", "2": "I prefer option 2"}.get(which, "Neither"), exact=True).click()
             r["error"] = wait_change("last", before, 120, done=r"^Recorded")
             page.wait_for_timeout(1500)
             r["recorded"] = text("last"); r["room"] = save_img("room", "room")
@@ -159,7 +159,8 @@ def serve(url, out, port):
         elif cmd == "look":
             if st["tool"] == "b":
                 r.update(status=text("status"), info=text("info"), recorded=text("last"),
-                         profile=text("prof"), room=save_img("room", "room"))
+                         profile=text("prof").split("Drop CSV")[0].strip(), meanings=text("meant"),
+                         room=save_img("room", "room"))
             else:
                 r.update(info=text("binfo"), room=save_img("bview", "room"))
         else:

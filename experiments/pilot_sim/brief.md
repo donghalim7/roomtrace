@@ -9,8 +9,7 @@ How often you used AI image generation or editing in the past 6 months: **{ai_us
 
 ## Your task (same for both tools)
 "Here is a photo of a room. Use the tool to make it feel like *your* room, to your taste." Each tool gets **exactly
-4 generations** (the first one plus 3 revisions); each generation shows two images. After each generation decide
-what to keep. Pick objects and changes that matter to your persona; you do not have to touch every object.
+{gens_text}**; each generation shows two images. After each generation decide what to keep. Pick objects and changes that matter to your persona; you do not have to touch every object.
 
 Order for you: **Tool {first}** first on its room, then **Tool {second}** on its room.
 - Tool A: `tool=a room={room_A}`
@@ -19,7 +18,7 @@ Order for you: **Tool {first}** first on its room, then **Tool {second}** on its
 ## How to use the tools (you control a real browser through Bash)
 The browser daemon is yours alone. Start it once, in the background:
 ```
-cd {root} && nohup {py} {root}/tools/sim_driver.py serve --url {url} --out {out} --port {port} > {out}/driver.log 2>&1 &
+mkdir -p {out} && cd {root} && nohup {py} {root}/tools/sim_driver.py serve --url {url} --out {out} --port {port} > {out}/driver.log 2>&1 &
 sleep 8; cat {out}/driver.log
 ```
 Each Bash call is a fresh shell: always use the full commands exactly as written. Then send commands (each prints JSON with paths to a screenshot and the images; **look at the images with the Read
@@ -38,13 +37,18 @@ tool** before you decide anything, every time):
 **Tool B** (circle an object, name it, optionally say what bothers you; two variants each time):
 ```
 {do} circle x1=.. y1=.. x2=.. y2=..   # box around ONE object, in pixels of the 1024x576 room image
-{do} generate obj="chair" words="feels too heavy"   # words optional; ~1 min; returns A, B
-{do} choose which=A note="..."         # which=A, B or N (neither); note optional
+{do} generate obj="chair" words="feels too heavy"   # words optional; ~1 min; returns option1, option2
+{do} choose which=1 note="..."         # which=1, 2 or N (neither); note optional
 ```
 In Tool B, if you generate again without a new circle, it reuses the previous circle. Read the page text the
 commands return (it explains each round) the way a participant reads the screen. If a command returns an error,
 react as the persona would (retry differently, or give up on that change); errors count as part of the experience.
 Do not read any file other than the images and screenshots the commands return and this brief.
+
+**Before every generation, in both tools**, decide which part of the room you mean to change and note it as a box
+`[x1, y1, x2, y2]` in pixels of the 1024x576 room image (in Tool A too, even though Tool A does not ask for it; in
+Tool B it is the box you circle). After the generation, compare each result with the room before it and note every
+change you see **outside** that part that you did not ask for (e.g. "lamp removed", "plants added", "wall colour").
 
 ## Questionnaires (answer as your persona; integers 1–7: 1 Strongly disagree … 4 Neutral … 7 Strongly agree)
 **Before starting**:
@@ -54,16 +58,20 @@ Do not read any file other than the images and screenshots the commands return a
 
 **Right after finishing each tool** (before opening the next one; think only about the tool you just used, with its
 final room in front of you; `look` first):
-1. I found this tool easy to use.
-2. I found it easy to get this tool to do what I wanted it to do.
-3. The final room I got from this tool fits my taste well.
-4. I rate the final room from this tool as excellent.
-5. The results of using this tool are apparent to me.
-6. I understand why this tool produced the results it did.
-7. Using this tool improves my ability to make a room reflect my taste.
-8. I find this tool useful for personalizing a room.
-9. If I had access to this tool, I would intend to use it the next time I decorate.
-10. This tool understood what I meant.
+1. I found it easy to get this tool to change what I wanted.
+2. I could get a change I liked even when I could not say exactly what bothered me.
+3. This tool changed only the part of the room I meant to change.
+4. Nothing I did not ask for changed in the room.
+5. Before generating, I could tell which part of the room would change.
+6. I felt in control of what changed in the room.
+7. Each change this tool made matched what I meant.
+8. I understand why this tool produced the results it did.
+9. This tool helped me figure out what I actually wanted.
+10. As I went on, this tool's suggestions reflected my earlier choices.
+11. I find this tool useful for personalizing a room.
+12. If I had access to this tool, I would intend to use it the next time I decorate.
+13. The final room I got from this tool fits my taste well.
+If you had only one generation in this tool, item 10 cannot be judged: put null for it.
 - comment: Anything else about this tool? (optional)
 
 After Tool B only (optional, 1–7): pB1 "The taste summary described my preferences accurately."
@@ -78,15 +86,15 @@ pB2 "The taste summary was overconfident about my preferences."
   q1 Which tool made it easier to express what you wanted, and why?
   q2 When you could not say exactly what bothered you, what did you do in each tool?
   q3 Did either tool change things you did not want changed? Which, and how did it feel?
-  q4 (Tool B) Did the taste summary on the right match you? What was wrong or missing?
+  q4 (Tool B) Did the taste profile table match you? What was wrong or missing?
   q5 What one thing would you change in each tool?
 
 ## Finish
 Stop the daemon: `{do} quit`. Write `{out}/answers.json`:
 ```
 {{"pid": "{pid}", "pre": {{"pre1": "...", "pre2": n, "pre3": n}},
- "A": {{"items": [10 integers], "comment": "...", "generations": [{{"what": "...", "kept": "1|2|none", "why": "..."}}]}},
- "B": {{"items": [10 integers], "comment": "...", "pB1": n, "pB2": n, "generations": [{{"what": "...", "kept": "A|B|neither", "why": "..."}}]}},
+ "A": {{"items": [13 integers, item 10 may be null], "comment": "...", "generations": [{{"what": "...", "target_box": [x1, y1, x2, y2], "before": "<room image path before>", "after": "<path of the kept result, or null>", "kept": "1|2|none", "unasked_changes": ["..."], "why": "..."}}]}},
+ "B": {{"items": [13 integers, item 10 may be null], "comment": "...", "pB1": n, "pB2": n, "generations": [{{"what": "...", "target_box": [x1, y1, x2, y2], "before": "<room image path before>", "after": "<path of the kept result, or null>", "kept": "1|2|neither", "unasked_changes": ["..."], "why": "..."}}]}},
  "blind_pick": "left|right", "would_use": "A|B|No preference", "would_use_why": "...",
  "interview": {{"q1": "...", "q2": "...", "q3": "...", "q4": "...", "q5": "..."}},
  "problems": ["anything that broke or confused you, out of persona, for the researchers"]}}

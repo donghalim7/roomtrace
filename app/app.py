@@ -136,7 +136,7 @@ def propose_pair(crop, obj, axis, profile):
 
 
 INTERP_ATTRS = ["color", "material", "form", "size", "style", "pattern"]
-COMPLAINTS = ["(nothing specific)", "looks too heavy", "too dark", "too plain", "doesn't match the room"]
+COMPLAINTS = ["(nothing specific)", "looks too heavy", "too dark", "too bright", "too plain", "doesn't match the room"]
 
 
 def interpret_pair(crop, obj, complaint, profile):
@@ -145,6 +145,8 @@ def interpret_pair(crop, obj, complaint, profile):
     sys_p = ("You help a non-expert redesign one object in their room. The user gave a vague complaint. "
              "Propose two DIFFERENT interpretations of what could fix it, each changing exactly one attribute "
              f"of the object, and the two must use different attributes from {attrs}. "
+             "If a word in the complaint has more than one sense (e.g. 'light' = pale colour or low weight, 'heavy' = "
+             "dark colour or bulky form), let A and B take different senses. Each change must be clearly visible. "
              "'lighting' means only the light the object gives off (brightness, colour temperature), never a time of day. "
              'Output only JSON: {"A": {"attribute": ..., "change": short phrase}, "B": {"attribute": ..., "change": short phrase}}.')
     learned = [f"'{r['attribute'][7:]}' meant {r['value']}" for r in profile if r["attribute"].startswith("means: ")]
@@ -456,7 +458,21 @@ DRAW_CSS = "#marks { display: none !important; }"
 
 
 def to_rows(profile):
-    return [[r[c] for c in COLS] for r in profile]
+    """Table rows: attribute preferences only; what the user's words meant is shown separately (meanings_md)."""
+    return [[r[c] for c in COLS] for r in profile if not r["attribute"].startswith("means: ")]
+
+
+def meanings_md(profile):
+    m = [f"- “{r['attribute'][7:]}” ({r['object']}) → {r['value']}" for r in profile if r["attribute"].startswith("means: ")]
+    return ("**What your words meant**\n" + "\n".join(m)) if m else ""
+
+
+def with_confidence(profile, item):
+    """A repeated choice in the same direction raises confidence (0.15 a time, at most 0.9); a reversal resets it."""
+    prev = next((r for r in profile if r["object"] == item["object"] and r["attribute"] == item["attribute"]), None)
+    if prev and prev["stance"] == item["stance"]:
+        item["confidence"] = round(min(0.9, max(float(prev["confidence"]), float(item["confidence"])) + 0.15), 2)
+    return item
 
 
 ADD_REMOVE = re.compile(r"\b(remove|delete|get rid|add|put|place|insert)\b", re.I)
@@ -483,8 +499,8 @@ def generate(base, marks, last_box, obj, chip, words, profile):
         (att_a, ch_a), (att_b, ch_b), src = interpret_pair(base.crop(box_px), obj, complaint, profile)
         a = edit_region(base, box_px, obj, ch_a, att_a, complaint)
         b = edit_region(base, box_px, obj, ch_b, att_b, complaint)
-        info = (f"Two readings of **“{complaint}”** for the **{obj}**.  A ({att_a}): *{ch_a}*  ·  "
-                f"B ({att_b}): *{ch_b}*  ({'profile LLM' if src == 'llm' else 'fallback'}, {time.time() - t:.0f} s)")
+        info = (f"Two readings of **“{complaint}”** for the **{obj}**.  Option 1 ({att_a}): *{ch_a}*  ·  "
+                f"Option 2 ({att_b}): *{ch_b}*")
         log_event("generate", obj=obj, mode="interpret", complaint=complaint, box=box_px,
                   A=[att_a, ch_a], B=[att_b, ch_b], source=src, latency_s=round(time.time() - t, 1))
         if reused:
@@ -499,13 +515,15 @@ def generate(base, marks, last_box, obj, chip, words, profile):
     opt_a, opt_b, src = propose_pair(base.crop(box_px), obj, axis, profile)
     a = edit_region(base, box_px, obj, opt_a, axis)
     b = edit_region(base, box_px, obj, opt_b, axis)
-    info = (f"This round varies the **{axis}** of the **{obj}**.  A: *{opt_a}*  ·  B: *{opt_b}*  "
-            f"({'proposed by the profile LLM' if src == 'llm' else 'fallback options'}, {time.time() - t:.0f} s)")
+    info = f"This round varies the **{axis}** of the **{obj}**.  Option 1: *{opt_a}*  ·  Option 2: *{opt_b}*"
     log_event("generate", obj=obj, mode="axis", axis=axis, box=box_px, A=opt_a, B=opt_b, source=src,
               latency_s=round(time.time() - t, 1))
     if reused:
         info = "(Used your previous circle.) " + info
     return a, b, {"obj": obj, "mode": "axis", "axis": axis}, info, list(box_px)
+
+
+LABEL = {"A": "option 1", "B": "option 2", "N": "neither"}
 
 
 def choose(which, note, a, b, pending, profile, base):
@@ -522,15 +540,17 @@ def choose(which, note, a, b, pending, profile, base):
         item = {"object": obj, "attribute": axis,
                 "value": ch[0] if which == "A" else ch[1] if which == "B" else f"not '{ch[0]}', not '{ch[1]}'",
                 "stance": "dislike" if which == "N" else "like", "confidence": 0.4,
-                "evidence": f"R{rnd}: chose {choice} for '{pending['complaint']}'" + (f"; note: {note}" if note else "")}
+                "evidence": f"R{rnd}: chose {LABEL[which]} for '{pending['complaint']}'" + (f"; note: {note}" if note else "")}
         meaning = {"object": obj, "attribute": f"means: {pending['complaint']}",
                    "value": axis if which != "N" else f"not {attrs[0]}, not {attrs[1]}",
-                   "stance": "like" if which != "N" else "dislike", "confidence": 0.4, "evidence": f"R{rnd}: chose {choice}"}
+                   "stance": "like" if which != "N" else "dislike", "confidence": 0.4, "evidence": f"R{rnd}: chose {LABEL[which]}"}
+        item, meaning = with_confidence(profile, item), with_confidence(profile, meaning)
         profile = [r for r in profile if not (r["object"] == obj and r["attribute"] in (item["attribute"], meaning["attribute"]))]
         profile += [item, meaning]
     else:
         item = profile_item(a, b, obj, pending["axis"], choice, note, rnd)
         item["stance"] = "dislike" if which == "N" else "like"
+        item = with_confidence(profile, item)
         profile = [r for r in profile if not (r["object"] == obj and r["attribute"] == item["attribute"])] + [item]
     if which == "A":
         base = a
@@ -541,13 +561,14 @@ def choose(which, note, a, b, pending, profile, base):
         save_room(base)
     room = gr.skip() if which == "N" else base   # Neither: the room is unchanged
     return profile, to_rows(profile), base, room, "", None, None, {}, "", \
-        f"Recorded: {item['object']} / {item['attribute']} → {item['value']} ({item['stance']}, {item['confidence']})"
+        f"Recorded: {item['object']} / {item['attribute']} → {item['value']} ({item['stance']}, {item['confidence']})", \
+        meanings_md(profile)
 
 
-def edit_profile(df):
-    """The user corrects the profile directly (DG3)."""
+def edit_profile(df, profile):
+    """The user corrects the profile directly (DG3). Word meanings are not in the table; keep them."""
     rows = df.values.tolist() if hasattr(df, "values") else df
-    out = []
+    out = [r for r in profile if r["attribute"].startswith("means: ")]
     for r in rows:
         if r and r[0] and r[1]:
             rec = dict(zip(COLS, r))
@@ -608,30 +629,33 @@ with gr.Blocks(title=TITLE) as demo:
                 clear = gr.Button("Clear marks", size="sm", scale=0)
             with gr.Row():
                 obj = gr.Textbox(label="Object in the box", placeholder="e.g. bed, chair, desk lamp, or 'room lighting'", scale=3)
-                go = gr.Button("Generate A / B", variant="primary", scale=1)
+                go = gr.Button("Generate two options", variant="primary", scale=1)
             chip = gr.Radio(COMPLAINTS, value=COMPLAINTS[0], label="What bothers you about it? (optional)")
-            words = gr.Textbox(label="…or in your own words (optional)", placeholder="e.g. it feels cramped")
+            words = gr.Textbox(label="…or in your own words (optional; used instead of the choice above)", placeholder="e.g. it feels cramped")
         with gr.Column(scale=2):
-            prof = gr.Dataframe(elem_id="prof", headers=COLS, label="Taste profile (AI estimate, editable)", interactive=True,
-                                col_count=(len(COLS), "fixed"), wrap=True)
             last = gr.Markdown(elem_id="last")
+            meant = gr.Markdown(elem_id="meant")
     info = gr.Markdown(elem_id="info")
     with gr.Row():
-        img_a = gr.Image(label="A", interactive=False, type="pil", elem_id="img_a")
-        img_b = gr.Image(label="B", interactive=False, type="pil", elem_id="img_b")
+        img_a = gr.Image(label="Option 1", interactive=False, type="pil", elem_id="img_a")
+        img_b = gr.Image(label="Option 2", interactive=False, type="pil", elem_id="img_b")
     note = gr.Textbox(label="Anything else? (optional)", placeholder="e.g. the grey looks too heavy")
     with gr.Row():
-        pa, pb, pn = gr.Button("I prefer A"), gr.Button("I prefer B"), gr.Button("Neither")
+        pa, pb, pn = gr.Button("I prefer option 1"), gr.Button("I prefer option 2"), gr.Button("Neither")
+    # full width so every column (value, stance, confidence, evidence) stays visible
+    prof = gr.Dataframe(elem_id="prof", headers=COLS, label="Taste profile (AI estimate, editable)", interactive=True,
+                        col_count=(len(COLS), "fixed"), wrap=True,
+                        column_widths=["12%", "12%", "30%", "9%", "11%", "26%"])
 
     clear.click(None, None, None, js="() => { window.rtClear && window.rtClear(); }")
     go.click(generate, [base, marks, last_box, obj, chip, words, profile], [img_a, img_b, pending, info, last_box])
     for btn, w in ((pa, "A"), (pb, "B"), (pn, "N")):
         btn.click(lambda n, a, b, p, pr, bs, w=w: choose(w, n, a, b, p, pr, bs),
                   [note, img_a, img_b, pending, profile, base],
-                  [profile, prof, base, canvas, marks, img_a, img_b, pending, note, last]).then(
+                  [profile, prof, base, canvas, marks, img_a, img_b, pending, note, last, meant]).then(
             lambda: "Updated. Circle the next object (or press Generate again to reuse the previous circle).",
             None, status)
-    prof.input(edit_profile, [prof], [profile])
+    prof.input(edit_profile, [prof, profile], [profile])
     demo.load(rt_load, None, [base, canvas, head_rt])
 
 # ---------------------------------------------------------------- baseline condition (direct prompting)

@@ -8,9 +8,17 @@ from pathlib import Path
 out, logs = Path(sys.argv[1]), Path(sys.argv[2])
 ans = {p.parent.name: json.loads(p.read_text()) for p in sorted(out.glob("P*/answers.json"))}
 pids = sorted(ans)
-CONS = {"Ease of use (1-2)": (0, 1), "Output quality (3-4)": (2, 3), "Result demonstrability (5-6)": (4, 5),
-        "Usefulness (7-8)": (6, 7)}
-SINGLE = {"Intention to use (9)": 8, "Understood me (10, extension)": 9}
+# Items v3 (2026-12-17): scope of the change is measured directly (3-6), plus pixel change outside the declared target.
+CONS = {"Ease of expressing (1-2)": (0, 1), "Scope: only the intended part changed (3-4)": (2, 3),
+        "Predictability & control (5-6)": (4, 5), "Intent match & understanding (7-8)": (6, 7),
+        "Preference discovery (9-10)": (8, 9)}
+SINGLE = {"Usefulness (11)": 10, "Intention to use (12)": 11, "Final room fits taste (13)": 12}
+
+
+def mean2(items, i, j):
+    """Mean of two items; item j may be null (e.g. item 8 after a single generation)."""
+    v = [items[k] for k in (i, j) if items[k] is not None]
+    return sum(v) / len(v)
 
 
 def wilcoxon_exact(d):
@@ -57,11 +65,12 @@ def q(v):
 
 rows, ps = [], []
 for name, (i, j) in CONS.items():
-    a = [(ans[p]["A"]["items"][i] + ans[p]["A"]["items"][j]) / 2 for p in pids]
-    b = [(ans[p]["B"]["items"][i] + ans[p]["B"]["items"][j]) / 2 for p in pids]
+    a = [mean2(ans[p]["A"]["items"], i, j) for p in pids]
+    b = [mean2(ans[p]["B"]["items"], i, j) for p in pids]
     pv, _ = wilcoxon_exact([y - x for x, y in zip(a, b)])
-    al = cronbach([[ans[p]["A"]["items"][i], ans[p]["A"]["items"][j]] for p in pids])
-    bl = cronbach([[ans[p]["B"]["items"][i], ans[p]["B"]["items"][j]] for p in pids])
+    full = [p for p in pids if None not in (ans[p]["A"]["items"][j], ans[p]["B"]["items"][j])]
+    al = cronbach([[ans[p]["A"]["items"][i], ans[p]["A"]["items"][j]] for p in full]) if full else float("nan")
+    bl = cronbach([[ans[p]["B"]["items"][i], ans[p]["B"]["items"][j]] for p in full]) if full else float("nan")
     rows.append([name, q(a), q(b), st.median([y - x for x, y in zip(a, b)]), pv, al, bl]); ps.append(pv)
 order = sorted(range(len(ps)), key=lambda k: ps[k])
 holm, run = [0] * len(ps), 0
@@ -103,7 +112,31 @@ for p in pids:
                    if json.loads(x).get("error") and json.loads(x).get("tool") == tool.lower()) \
             if (out / p / "actions.jsonl").exists() else "?"
         L.append(f"| {p} | {tool} | {span:.0f} | {lat:.0f} | {span - lat:.0f} | {gens} | {errs} |")
-L.append("\nAs prescribed for n ≤ 12: Wilcoxon signed-rank on the four constructs with Holm correction; items 9–10, "
+# objective scope: mean absolute pixel change outside / inside the participant's declared target box
+L.append("\n| Participant | Tool | Target box | Δ inside target | Δ outside target (box + 25% margin) | Unasked changes noted |")
+L.append("|---|---|---|---|---|---|")
+import numpy as np
+from PIL import Image
+scope = {"A": [], "B": []}
+for p in pids:
+    for tool in ("A", "B"):
+        for g in ans[p][tool].get("generations", []):
+            box, b0, b1 = g.get("target_box"), g.get("before"), g.get("after")
+            unasked = len(g.get("unasked_changes") or [])
+            if not (box and b0 and b1 and Path(b0).exists() and Path(b1).exists()):
+                L.append(f"| {p} | {tool} | {box} | – | – | {unasked} |"); continue
+            x = np.asarray(Image.open(b0).convert("RGB").resize((1024, 576)), dtype=np.float32)
+            y = np.asarray(Image.open(b1).convert("RGB").resize((1024, 576)), dtype=np.float32)
+            x1, y1, x2, y2 = map(int, box); mx, my = (x2 - x1) // 4, (y2 - y1) // 4
+            m = np.zeros((576, 1024), bool); m[max(0, y1 - my):y2 + my, max(0, x1 - mx):x2 + mx] = True
+            d = np.abs(x - y).mean(axis=2)
+            inside, outside = float(d[y1:y2, x1:x2].mean()), float(d[~m].mean())
+            scope[tool].append(outside)
+            L.append(f"| {p} | {tool} | {box} | {inside:.1f} | {outside:.1f} | {unasked} |")
+for tool in ("A", "B"):
+    if scope[tool]:
+        L.append(f"\nTool {tool}: median pixel change outside the target {st.median(scope[tool]):.1f} (0–255 scale, n={len(scope[tool])})")
+L.append("\nAs prescribed for n ≤ 12: Wilcoxon signed-rank on the five constructs with Holm correction; items 11–13, "
          "blind pick and active time descriptive. These are LLM-simulated participants: use only to debug the "
          "protocol, never as study evidence.")
 txt = "\n".join(L)
