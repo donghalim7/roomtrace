@@ -2,7 +2,7 @@
 
 Discovering interior preferences through contrastive image feedback. Team AGIS term project (KAIST, Generative Models and Unsupervised Learning, Fall 2026).
 
-A user circles one object in a room photo and may add a vague complaint ("looks too heavy"). The system shows two readings of that complaint, each changing one attribute of the object, and records the choice in an editable taste profile, including what the user's words meant.
+A user marks one object in a room photo (two clicks) and may add a vague complaint ("looks too heavy"). The system shows two readings of that complaint, each changing one attribute of the object, and records the choice in an editable taste profile, including what the user's words meant.
 
 ![Two readings of "want a bigger lamp"](docs/images/demo_two_readings.jpg)
 
@@ -10,7 +10,7 @@ A user circles one object in a room photo and may add a vague complaint ("looks 
 
 ```
 app/
-  app.py              Gradio playground (circle → complaint → A/B → taste profile)
+  app.py              Gradio playground (box → complaint → A/B → taste profile)
   flux3_bbox.py       box format helpers, vendored from black-forest-labs/flux-3-image-klein (Apache-2.0)
 experiments/
   run_tests.py        whole-image feasibility tests (structure, attribute isolation, carryover, latency)
@@ -69,7 +69,7 @@ scripts/slurm/submit.sh exp [tests bbox pup qwen]            # 1 GPU; default ru
 
 Do not set `MODEL_OUTPUT_DIR` yourself: `bundle-sbatch` sets it to `<bundle>/code-output` and refuses a submission that already has it. Logs go to `<bundle>/logs/slurm.out`. The jobs use the conda env `roomtrace` (or `ROOMTRACE_PYTHON=/path/to/python`) and read the HF token from `HF_TOKEN_FILE`.
 
-Use: circle or paint over one object, type its name, optionally pick or type a complaint, press **Generate A / B** (about 50–90 s), then choose. After a choice, wait until the editor stops showing "processing" before drawing the next circle.
+Use: click two opposite corners around one object, type its name, optionally pick or type a complaint, press **Generate A / B** (about 60–110 s on A100s), then choose. A third click starts a new box.
 
 Experiments (one GPU each is enough; run `run_tests.py` before `run_profile_llm.py`):
 
@@ -84,7 +84,7 @@ Outputs go to `outputs/` (git-ignored).
 
 ## Known issues
 
-- After choosing A or B the editor reloads for ~10 s; strokes drawn during that time are lost.
+- The room is a plain image boxed by two clicks: the earlier drawing editor (gr.ImageEditor) froze for seconds, or for good over a share link, after each choice.
 - Object edits keep changed pixels connected to the object (shadows, a grown plant); in two of three test cases the model added no new shadow outside the box.
 - Lamp lighting is applied only around the lamp; type 'room lighting' or 'ceiling light' as the object to relight the whole room.
 - When stopping the app through `srun`, check that no `app.py` process is left on the GPU node.

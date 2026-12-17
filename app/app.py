@@ -350,32 +350,55 @@ def relight(base, box_px, obj, option):
 
 
 # ---------------------------------------------------------------- UI logic
-def box_from_strokes(ed, size):
-    """Bounding box (x1, y1, x2, y2) of everything the user painted or circled, in image pixels."""
-    import numpy as np
-    layers = (ed or {}).get("layers") or []
-    alpha = None
-    for layer in layers:
-        if layer is None:
-            continue
-        a = np.asarray(layer.convert("RGBA").resize(size))[..., 3] > 0
-        alpha = a if alpha is None else (alpha | a)
-    if alpha is None or not alpha.any():
+def box_from_points(pts, size):
+    """Box (x1, y1, x2, y2) from the last two clicked corners, in image pixels; None until two clicks."""
+    if len(pts) < 2:
         return None
-    ys, xs = np.nonzero(alpha)
-    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    (ax, ay), (bx, by) = pts[-2], pts[-1]
+    W, H = size
+    x1, x2 = sorted((max(0, min(W, int(ax))), max(0, min(W, int(bx)))))
+    y1, y2 = sorted((max(0, min(H, int(ay))), max(0, min(H, int(by)))))
+    return x1, y1, x2, y2
+
+
+def draw_mark(base, pts):
+    """The current room with the clicked corner(s) and, after two clicks, the box drawn on top."""
+    im = base.copy(); d = ImageDraw.Draw(im)
+    box = box_from_points(pts, base.size)
+    if box:
+        d.rectangle(box, outline=(229, 72, 77), width=4)
+    for x, y in pts[-2:] if box else pts[-1:]:
+        d.ellipse((x - 7, y - 7, x + 7, y + 7), fill=(229, 72, 77), outline="white", width=2)
+    return im
+
+
+def on_click(base, pts, evt: gr.SelectData):
+    """1st click: one corner. 2nd click: the box. A 3rd click starts a new box."""
+    x, y = evt.index[0], evt.index[1]
+    pts = [[x, y]] if len(pts) != 1 else pts + [[x, y]]
+    msg = ("Now click the opposite corner of the object." if len(pts) == 1 else
+           "Box set. Name the object and press **Generate A / B** (click again to start a new box).")
+    return pts, draw_mark(base, pts), msg
 
 
 def to_rows(profile):
     return [[r[c] for c in COLS] for r in profile]
 
 
-def generate(base, ed, obj, chip, words, profile):
-    box_px = box_from_strokes(ed, base.size)
-    if box_px is None or not obj.strip():
-        raise gr.Error("Circle or paint over the object first, and name it.")
+ADD_REMOVE = re.compile(r"\b(remove|delete|get rid|add|put|place|insert)\b", re.I)
+
+
+def generate(base, pts, obj, chip, words, profile):
+    box_px = box_from_points(pts, base.size)
+    if box_px is None:
+        raise gr.Error("No box yet: click two opposite corners around the object in the room image.")
+    if not (obj or "").strip():
+        raise gr.Error("Type the object's name (e.g. chair, desk lamp).")
+    if ADD_REMOVE.search(obj):
+        raise gr.Error("Type only the object's name (e.g. desk lamp). RoomTrace changes one attribute of an "
+                       "object that is already there; it does not add or remove objects.")
     if (box_px[2] - box_px[0]) < 16 or (box_px[3] - box_px[1]) < 16:
-        raise gr.Error("That mark is too small. Circle the whole object.")
+        raise gr.Error("That box is too small. Click corners around the whole object.")
     obj = obj.strip().lower()
     complaint = (words or "").strip() or ("" if chip in (None, COMPLAINTS[0]) else chip)
     if complaint:
@@ -392,7 +415,7 @@ def generate(base, ed, obj, chip, words, profile):
     done = {r["attribute"] for r in profile if r["object"] == obj}
     axis = next((a for a in axes_for(obj) if a not in done), None)
     if axis is None:
-        raise gr.Error(f"All attributes of the {obj} are decided. Circle another object.")
+        raise gr.Error(f"All attributes of the {obj} are decided. Mark another object.")
     t = time.time()
     opt_a, opt_b, src = propose_pair(base.crop(box_px), obj, axis, profile)
     a = edit_region(base, box_px, obj, opt_a, axis)
@@ -454,15 +477,14 @@ def edit_profile(df):
 
 START = Image.open(ROOT / "assets" / "room.jpg").convert("RGB").resize((1024, 576))
 with gr.Blocks(title="RoomTrace demo") as demo:
-    gr.Markdown("## RoomTrace demo\nCircle an object, name it, optionally say what bothers you, then compare two variants that each change **one** attribute.")
+    gr.Markdown("## RoomTrace demo\nClick two corners around an object, name it, optionally say what bothers you, then compare two variants that each change **one** attribute.")
     base, pts, profile, pending = gr.State(START), gr.State([]), gr.State([]), gr.State({})
     with gr.Row():
         with gr.Column(scale=3):
-            canvas = gr.ImageEditor(value=START, label="Current room: drag to circle or paint over one object",
-                                    type="pil", sources=(), transforms=(), layers=False, canvas_size=(1024, 576),
-                                    brush=gr.Brush(colors=["#E5484D"], default_size=10, color_mode="fixed"),
-                                    eraser=gr.Eraser(default_size=24))
-            status = gr.Markdown("Drag over the object you want to change (a rough circle is enough).")
+            # a plain image + two clicks: the WebGL ImageEditor froze for seconds (or for good) after each choice
+            canvas = gr.Image(value=START, label="Current room: click two opposite corners around one object",
+                              type="pil", interactive=False)
+            status = gr.Markdown("Click one corner of the object you want to change, then the opposite corner.")
             with gr.Row():
                 obj = gr.Textbox(label="Object in the box", placeholder="e.g. bed, chair, desk lamp, or 'room lighting'", scale=3)
                 go = gr.Button("Generate A / B", variant="primary", scale=1)
@@ -480,11 +502,13 @@ with gr.Blocks(title="RoomTrace demo") as demo:
     with gr.Row():
         pa, pb, pn = gr.Button("I prefer A"), gr.Button("I prefer B"), gr.Button("Neither")
 
-    go.click(generate, [base, canvas, obj, chip, words, profile], [img_a, img_b, pending, info])
+    canvas.select(on_click, [base, pts], [pts, canvas, status])
+    go.click(generate, [base, pts, obj, chip, words, profile], [img_a, img_b, pending, info])
     for btn, w in ((pa, "A"), (pb, "B"), (pn, "N")):
         btn.click(lambda n, a, b, p, pr, bs, w=w: choose(w, n, a, b, p, pr, bs),
                   [note, img_a, img_b, pending, profile, base],
-                  [profile, prof, base, canvas, pts, img_a, img_b, pending, note, last])
+                  [profile, prof, base, canvas, pts, img_a, img_b, pending, note, last]).then(
+            lambda: "Click one corner of the next object, then the opposite corner.", None, status)
     prof.input(edit_profile, [prof], [profile])
 
 # ---------------------------------------------------------------- baseline condition (direct prompting)

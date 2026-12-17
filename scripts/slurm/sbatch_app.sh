@@ -9,4 +9,6 @@
 . "$ROOMTRACE_ROOT/scripts/slurm/env.sh" || exit 1
 PORT="${ROOMTRACE_PORT:-7860}"
 echo "[app] after 'Running on', from the login node:  ssh -N -L $PORT:$(hostname):$PORT <login-node>  → http://localhost:$PORT"
-exec "$ROOMTRACE_PYTHON" app/app.py --port "$PORT" "$@"
+# ROOMTRACE_AUTH=user:password (env, not argv, so it does not show in scontrol) adds --auth
+AUTH=(); [ -n "${ROOMTRACE_AUTH:-}" ] && AUTH=(--auth "$ROOMTRACE_AUTH")
+exec "$ROOMTRACE_PYTHON" app/app.py --port "$PORT" "${AUTH[@]}" "$@"

@@ -1,6 +1,6 @@
 """Capture clean, high-DPI screenshots of the running demo (two real rounds).
 Usage: python tools/capture_demo.py URL user:password"""
-import math, re, sys, time
+import re, sys, time
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -8,20 +8,17 @@ URL, AUTH = sys.argv[1], sys.argv[2]
 OUT = Path(__file__).resolve().parents[1] / "outputs" / "captures"; OUT.mkdir(parents=True, exist_ok=True)
 
 
-def editor_box(page):
-    cands = [c for c in (el.bounding_box() for el in page.locator("canvas").all()) if c]
-    return max(cands, key=lambda r: r["width"] * r["height"])
+def room_img(page):
+    """The current-room image (the first image served by the app)."""
+    return page.locator("img[src*='gradio_api/file']").first
 
 
-def loop(page, cx, cy, rx, ry):
-    bb = editor_box(page)
-    pts = [(cx + rx * math.cos(t / 28 * 2 * math.pi), cy + ry * math.sin(t / 28 * 2 * math.pi)) for t in range(30)]
-    page.mouse.move(bb["x"] + pts[0][0] / 1024 * bb["width"], bb["y"] + pts[0][1] / 576 * bb["height"])
-    page.mouse.down()
-    for x, y in pts[1:]:
-        page.mouse.move(bb["x"] + x / 1024 * bb["width"], bb["y"] + y / 576 * bb["height"], steps=3)
-    page.mouse.up()
-    time.sleep(1.5)
+def mark_box(page, cx, cy, rx, ry):
+    """Click two opposite corners of the box (cx-rx, cy-ry)-(cx+rx, cy+ry), in 1024x576 image pixels."""
+    for x, y in ((cx - rx, cy - ry), (cx + rx, cy + ry)):
+        bb = room_img(page).bounding_box()
+        page.mouse.click(bb["x"] + x / 1024 * bb["width"], bb["y"] + y / 576 * bb["height"])
+        time.sleep(1.5)
 
 
 def shot(page, name, el_boxes, pad=10):
@@ -32,16 +29,13 @@ def shot(page, name, el_boxes, pad=10):
 
 def run_round(page, tag, obj, words, chip, loop_args, choose):
     time.sleep(2)
-    page.get_by_text(re.compile("processing")).first.wait_for(state="hidden", timeout=120_000)
-    time.sleep(2)
-    loop(page, *loop_args)
+    mark_box(page, *loop_args)
     page.get_by_label("Object in the box").fill(obj)
     if chip:
         page.get_by_label(chip).check()
     page.get_by_label("…or in your own words (optional)").fill(words)
     # step 1: the marked room and the inputs
-    ed = page.locator("canvas").all()
-    shot(page, f"{tag}_1_mark", [editor_box(page), page.get_by_label("Object in the box").bounding_box(),
+    shot(page, f"{tag}_1_mark", [room_img(page).bounding_box(), page.get_by_label("Object in the box").bounding_box(),
                                  page.get_by_text("What bothers you about it?").bounding_box(),
                                  page.get_by_label("…or in your own words (optional)").bounding_box()])
     t = time.time()
@@ -68,9 +62,8 @@ with sync_playwright() as p:
     user, pw = AUTH.split(":", 1)
     page.get_by_label("username").fill(user); page.get_by_label("password").fill(pw)
     page.get_by_role("button", name="Login").click()
-    page.locator("canvas").first.wait_for(); time.sleep(4)
+    room_img(page).wait_for(timeout=60_000); time.sleep(4)
     run_round(page, "r1_lamp", "lamp", "want a bigger lamp", None, (487, 232, 32, 48), "A")
-    page.locator("canvas").first.wait_for(); time.sleep(3)
     run_round(page, "r2_chair", "chair", "", "looks too heavy", (500, 345, 58, 78), "A")
     page.screenshot(path=str(OUT / "full_page.png"), full_page=True)
     b.close()
