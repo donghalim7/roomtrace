@@ -350,35 +350,85 @@ def relight(base, box_px, obj, option):
 
 
 # ---------------------------------------------------------------- UI logic
-def box_from_points(pts, size):
-    """Box (x1, y1, x2, y2) from the last two clicked corners, in image pixels; None until two clicks."""
+def box_from_marks(marks, size):
+    """Bounding box (x1, y1, x2, y2) of the points the user drew, in image pixels. `marks` is the JSON list of
+    [x, y] points (image pixels) that DRAW_JS writes into the hidden #marks textbox."""
+    try:
+        pts = json.loads(marks or "[]")
+    except ValueError:
+        return None
     if len(pts) < 2:
         return None
-    (ax, ay), (bx, by) = pts[-2], pts[-1]
     W, H = size
-    x1, x2 = sorted((max(0, min(W, int(ax))), max(0, min(W, int(bx)))))
-    y1, y2 = sorted((max(0, min(H, int(ay))), max(0, min(H, int(by)))))
-    return x1, y1, x2, y2
+    xs = [min(W, max(0, float(p[0]))) for p in pts]; ys = [min(H, max(0, float(p[1]))) for p in pts]
+    return int(min(xs)), int(min(ys)), int(max(xs)) + 1, int(max(ys)) + 1
 
 
-def draw_mark(base, pts):
-    """The current room with the clicked corner(s) and, after two clicks, the box drawn on top."""
-    im = base.copy(); d = ImageDraw.Draw(im)
-    box = box_from_points(pts, base.size)
-    if box:
-        d.rectangle(box, outline=(229, 72, 77), width=4)
-    for x, y in pts[-2:] if box else pts[-1:]:
-        d.ellipse((x - 7, y - 7, x + 7, y + 7), fill=(229, 72, 77), outline="white", width=2)
-    return im
-
-
-def on_click(base, pts, evt: gr.SelectData):
-    """1st click: one corner. 2nd click: the box. A 3rd click starts a new box."""
-    x, y = evt.index[0], evt.index[1]
-    pts = [[x, y]] if len(pts) != 1 else pts + [[x, y]]
-    msg = ("Now click the opposite corner of the object." if len(pts) == 1 else
-           "Box set. Name the object and press **Generate A / B** (click again to start a new box).")
-    return pts, draw_mark(base, pts), msg
+# Freehand marking on a plain 2D canvas laid over the room image. gr.ImageEditor (WebGL) re-exported and
+# re-uploaded its layers ~27 times in 12 s after every choice; over a share link and in Safari it froze.
+# Here only the stroke points travel to the server (hidden #marks textbox); the canvas clears when the image changes.
+DRAW_JS = """
+() => {
+  const COLOR = '#E5484D';
+  const setMarks = (v) => {
+    const t = document.querySelector('#marks textarea, #marks input');
+    if (!t) return;
+    t.value = v; t.dispatchEvent(new Event('input', {bubbles: true}));
+  };
+  let pts = [], src = null;
+  const geom = (img) => {           // displayed image area inside the <img> box (object-fit: contain)
+    const r = img.getBoundingClientRect(), nw = img.naturalWidth || 1, nh = img.naturalHeight || 1;
+    const s = Math.min(r.width / nw, r.height / nh), w = nw * s, h = nh * s;
+    return {x: (r.width - w) / 2, y: (r.height - h) / 2, w, h, s, nw, nh, r};
+  };
+  const attach = () => {
+    const root = document.querySelector('#room');
+    const img = root && root.querySelector('img');
+    if (!img || !img.complete || !img.naturalWidth) return;
+    const host = img.parentElement; host.style.position = 'relative';
+    let cv = host.querySelector('canvas.rt-draw');
+    if (!cv) {
+      cv = document.createElement('canvas'); cv.className = 'rt-draw';
+      Object.assign(cv.style, {position: 'absolute', zIndex: 20, cursor: 'crosshair', touchAction: 'none'});
+      host.appendChild(cv);
+      let down = false;
+      const at = (e) => { const g = geom(img), b = cv.getBoundingClientRect();
+        return [(e.clientX - b.left) / g.s, (e.clientY - b.top) / g.s]; };
+      const line = (p, q) => { const c = cv.getContext('2d'), g = geom(img);
+        c.strokeStyle = COLOR; c.lineWidth = 6; c.lineCap = 'round'; c.lineJoin = 'round';
+        c.beginPath(); c.moveTo(p[0] * g.s, p[1] * g.s); c.lineTo(q[0] * g.s, q[1] * g.s); c.stroke(); };
+      cv.addEventListener('pointerdown', (e) => { down = true; cv.setPointerCapture(e.pointerId);
+        const p = at(e); pts.push(p); line(p, p); e.preventDefault(); });
+      cv.addEventListener('pointermove', (e) => { if (!down) return; const p = at(e);
+        line(pts[pts.length - 1], p); pts.push(p); e.preventDefault(); });
+      const up = () => { if (!down) return; down = false;
+        setMarks(JSON.stringify(pts.map(([x, y]) => [Math.round(x), Math.round(y)]))); };
+      cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+    }
+    const g = geom(img), hb = host.getBoundingClientRect();
+    Object.assign(cv.style, {left: (g.r.left - hb.left + g.x) + 'px', top: (g.r.top - hb.top + g.y) + 'px',
+                             width: g.w + 'px', height: g.h + 'px'});
+    if (cv.width !== Math.round(g.w) || cv.height !== Math.round(g.h)) {
+      cv.width = Math.round(g.w); cv.height = Math.round(g.h);
+      const c = cv.getContext('2d'), s = g.s;           // resizing wipes the canvas: redraw the points
+      for (let i = 1; i < pts.length; i++) { c.strokeStyle = COLOR; c.lineWidth = 6; c.lineCap = 'round';
+        c.beginPath(); c.moveTo(pts[i-1][0] * s, pts[i-1][1] * s); c.lineTo(pts[i][0] * s, pts[i][1] * s); c.stroke(); }
+    }
+    if (src !== img.src) {                                // a new room: start clean
+      if (src !== null) { pts = []; cv.getContext('2d').clearRect(0, 0, cv.width, cv.height); setMarks(''); }
+      src = img.src;
+    }
+  };
+  window.rtClear = () => { pts = []; const cv = document.querySelector('#room canvas.rt-draw');
+    if (cv) cv.getContext('2d').clearRect(0, 0, cv.width, cv.height); setMarks(''); };
+  new MutationObserver(attach).observe(document.body, {subtree: true, childList: true, attributes: true,
+                                                       attributeFilter: ['src', 'style', 'class']});
+  window.addEventListener('resize', attach);
+  document.addEventListener('load', attach, true);
+  setInterval(attach, 1000);
+}
+"""
+DRAW_CSS = "#marks { display: none !important; }"
 
 
 def to_rows(profile):
@@ -388,17 +438,20 @@ def to_rows(profile):
 ADD_REMOVE = re.compile(r"\b(remove|delete|get rid|add|put|place|insert)\b", re.I)
 
 
-def generate(base, pts, obj, chip, words, profile):
-    box_px = box_from_points(pts, base.size)
+def generate(base, marks, last_box, obj, chip, words, profile):
+    box_px, reused = box_from_marks(marks, base.size), False
+    if box_px is None and last_box:
+        # nothing drawn this round: reuse the previous circle (said in the info line)
+        box_px, reused = tuple(last_box), True
     if box_px is None:
-        raise gr.Error("No box yet: click two opposite corners around the object in the room image.")
+        raise gr.Error("No circle yet: drag over the object in the room picture to circle it.")
     if not (obj or "").strip():
         raise gr.Error("Type the object's name (e.g. chair, desk lamp).")
     if ADD_REMOVE.search(obj):
         raise gr.Error("Type only the object's name (e.g. desk lamp). RoomTrace changes one attribute of an "
                        "object that is already there; it does not add or remove objects.")
     if (box_px[2] - box_px[0]) < 16 or (box_px[3] - box_px[1]) < 16:
-        raise gr.Error("That box is too small. Click corners around the whole object.")
+        raise gr.Error("That mark is too small. Circle the whole object.")
     obj = obj.strip().lower()
     complaint = (words or "").strip() or ("" if chip in (None, COMPLAINTS[0]) else chip)
     if complaint:
@@ -410,8 +463,10 @@ def generate(base, pts, obj, chip, words, profile):
                 f"B ({att_b}): *{ch_b}*  ({'profile LLM' if src == 'llm' else 'fallback'}, {time.time() - t:.0f} s)")
         log_event("generate", obj=obj, mode="interpret", complaint=complaint, box=box_px,
                   A=[att_a, ch_a], B=[att_b, ch_b], source=src, latency_s=round(time.time() - t, 1))
+        if reused:
+            info = "(Used your previous circle.) " + info
         return a, b, {"obj": obj, "mode": "interpret", "complaint": complaint, "attrs": [att_a, att_b],
-                      "changes": [ch_a, ch_b]}, info
+                      "changes": [ch_a, ch_b]}, info, list(box_px)
     done = {r["attribute"] for r in profile if r["object"] == obj}
     axis = next((a for a in axes_for(obj) if a not in done), None)
     if axis is None:
@@ -424,7 +479,9 @@ def generate(base, pts, obj, chip, words, profile):
             f"({'proposed by the profile LLM' if src == 'llm' else 'fallback options'}, {time.time() - t:.0f} s)")
     log_event("generate", obj=obj, mode="axis", axis=axis, box=box_px, A=opt_a, B=opt_b, source=src,
               latency_s=round(time.time() - t, 1))
-    return a, b, {"obj": obj, "mode": "axis", "axis": axis}, info
+    if reused:
+        info = "(Used your previous circle.) " + info
+    return a, b, {"obj": obj, "mode": "axis", "axis": axis}, info, list(box_px)
 
 
 def choose(which, note, a, b, pending, profile, base):
@@ -456,7 +513,8 @@ def choose(which, note, a, b, pending, profile, base):
     elif which == "B":
         base = b
     log_event("choose", obj=obj, choice=choice, note=note or "", recorded=item)
-    return profile, to_rows(profile), base, base, [], None, None, {}, "", \
+    room = gr.skip() if which == "N" else base   # Neither: the room is unchanged
+    return profile, to_rows(profile), base, room, "", None, None, {}, "", \
         f"Recorded: {item['object']} / {item['attribute']} → {item['value']} ({item['stance']}, {item['confidence']})"
 
 
@@ -477,14 +535,18 @@ def edit_profile(df):
 
 START = Image.open(ROOT / "assets" / "room.jpg").convert("RGB").resize((1024, 576))
 with gr.Blocks(title="RoomTrace demo") as demo:
-    gr.Markdown("## RoomTrace demo\nClick two corners around an object, name it, optionally say what bothers you, then compare two variants that each change **one** attribute.")
-    base, pts, profile, pending = gr.State(START), gr.State([]), gr.State([]), gr.State({})
+    gr.Markdown("## RoomTrace demo\nCircle an object, name it, optionally say what bothers you, then compare two variants that each change **one** attribute.")
+    base, profile, pending = gr.State(START), gr.State([]), gr.State({})
+    last_box = gr.State(None)
     with gr.Row():
         with gr.Column(scale=3):
-            # a plain image + two clicks: the WebGL ImageEditor froze for seconds (or for good) after each choice
-            canvas = gr.Image(value=START, label="Current room: click two opposite corners around one object",
-                              type="pil", interactive=False)
-            status = gr.Markdown("Click one corner of the object you want to change, then the opposite corner.")
+            # plain image + DRAW_JS canvas overlay (see DRAW_JS for why not gr.ImageEditor)
+            canvas = gr.Image(value=START, label="Current room: drag to circle or paint over one object",
+                              type="pil", interactive=False, elem_id="room", buttons=[])
+            marks = gr.Textbox(elem_id="marks", container=False, show_label=False)
+            with gr.Row():
+                status = gr.Markdown("Drag over the object you want to change (a rough circle is enough).")
+                clear = gr.Button("Clear marks", size="sm", scale=0)
             with gr.Row():
                 obj = gr.Textbox(label="Object in the box", placeholder="e.g. bed, chair, desk lamp, or 'room lighting'", scale=3)
                 go = gr.Button("Generate A / B", variant="primary", scale=1)
@@ -502,13 +564,14 @@ with gr.Blocks(title="RoomTrace demo") as demo:
     with gr.Row():
         pa, pb, pn = gr.Button("I prefer A"), gr.Button("I prefer B"), gr.Button("Neither")
 
-    canvas.select(on_click, [base, pts], [pts, canvas, status])
-    go.click(generate, [base, pts, obj, chip, words, profile], [img_a, img_b, pending, info])
+    clear.click(None, None, None, js="() => { window.rtClear && window.rtClear(); }")
+    go.click(generate, [base, marks, last_box, obj, chip, words, profile], [img_a, img_b, pending, info, last_box])
     for btn, w in ((pa, "A"), (pb, "B"), (pn, "N")):
         btn.click(lambda n, a, b, p, pr, bs, w=w: choose(w, n, a, b, p, pr, bs),
                   [note, img_a, img_b, pending, profile, base],
-                  [profile, prof, base, canvas, pts, img_a, img_b, pending, note, last]).then(
-            lambda: "Click one corner of the next object, then the opposite corner.", None, status)
+                  [profile, prof, base, canvas, marks, img_a, img_b, pending, note, last]).then(
+            lambda: "Updated. Circle the next object (or press Generate again to reuse the previous circle).",
+            None, status)
     prof.input(edit_profile, [prof], [profile])
 
 # ---------------------------------------------------------------- baseline condition (direct prompting)
@@ -573,5 +636,6 @@ if __name__ == "__main__":
     print(f"[{cond}] study log: {LOG['path']}", flush=True)
     load_models()
     log_event("start", condition=cond, participant=args.participant)
-    (baseline_demo if args.baseline else demo).queue(default_concurrency_limit=1).launch(server_name="0.0.0.0", server_port=args.port,
+    (baseline_demo if args.baseline else demo).queue(default_concurrency_limit=1).launch(
+        server_name="0.0.0.0", server_port=args.port, js=DRAW_JS, css=DRAW_CSS,
                                                     share=args.share, auth=auth)

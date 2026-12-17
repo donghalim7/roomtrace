@@ -1,10 +1,10 @@
-"""End-to-end check of the running demo in a headless browser: box an object (two clicks), generate A/B, pick one.
+"""End-to-end check of the running demo in a headless browser: circle an object, generate A/B, pick one.
 
 Examples (demo on localhost:7860, password in ROOMTRACE_AUTH="user:password"):
   python tools/e2e_demo.py --obj chair --chip "looks too heavy"
   python tools/e2e_demo.py --obj lamp --words "want a bigger lamp" --loop 487 232 30 45
 """
-import argparse, os, re, time
+import argparse, math, os, re, time
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -14,7 +14,7 @@ ap.add_argument("--obj", default="chair")
 ap.add_argument("--chip", default=None, help="one of the complaint chips, e.g. 'looks too heavy'")
 ap.add_argument("--words", default="", help="free-text complaint")
 ap.add_argument("--loop", type=float, nargs=4, default=[500, 345, 55, 75], metavar=("CX", "CY", "RX", "RY"),
-                help="box centre and half-size, in 1024x576 image pixels")
+                help="ellipse to draw, in 1024x576 image pixels")
 ap.add_argument("--choose", default="A", choices=["A", "B"])
 args = ap.parse_args()
 OUT = Path(__file__).resolve().parents[1] / "outputs" / "e2e"; OUT.mkdir(parents=True, exist_ok=True)
@@ -29,15 +29,19 @@ with sync_playwright() as p:
         page.get_by_label("username").fill(user)
         page.get_by_label("password").fill(pw)
         page.get_by_role("button", name="Login").click()
-    room = page.locator("img[src*='gradio_api/file']").first
-    room.wait_for(timeout=60_000)
+    page.locator("canvas").first.wait_for()
     time.sleep(4)
-    # click two opposite corners of the box around the object
-    cx, cy, rx, ry = args.loop
-    for x, y in ((cx - rx, cy - ry), (cx + rx, cy + ry)):
-        bb = room.bounding_box()
-        page.mouse.click(bb["x"] + x / 1024 * bb["width"], bb["y"] + y / 576 * bb["height"])
-        time.sleep(1.5)
+    # the editor canvas is the largest <canvas>; drag a rough loop around the object
+    cands = [c for c in (el.bounding_box() for el in page.locator("canvas").all()) if c]
+    bb = max(cands, key=lambda r: r["width"] * r["height"])
+    cx, cy, rx, ry = args.loop[0] / 1024, args.loop[1] / 576, args.loop[2] / 1024, args.loop[3] / 576
+    pts = [(cx + rx * math.cos(t / 24 * 2 * math.pi), cy + ry * math.sin(t / 24 * 2 * math.pi)) for t in range(25)]
+    page.mouse.move(bb["x"] + pts[0][0] * bb["width"], bb["y"] + pts[0][1] * bb["height"])
+    page.mouse.down()
+    for fx, fy in pts[1:]:
+        page.mouse.move(bb["x"] + fx * bb["width"], bb["y"] + fy * bb["height"], steps=3)
+    page.mouse.up()
+    time.sleep(1.5)
     page.get_by_label("Object in the box").fill(args.obj)
     if args.chip:
         page.get_by_label(args.chip).check()
