@@ -47,13 +47,36 @@ FALLBACK = {
 SHADOWS = os.environ.get("ROOMTRACE_SHADOWS", "1") != "0"
 RELIGHT = os.environ.get("ROOMTRACE_RELIGHT", "raw")
 # Study log: one JSON line per event (outputs/study_logs/<condition>_<participant>_<start>.jsonl), set in __main__.
-LOG = {"path": None}
+# --study: one directory, one file per condition and participant (participant from the page URL, ?p=P01).
+LOG = {"path": None, "dir": None, "participant": "anon"}
 
 
-def log_event(kind, **kw):
-    if LOG["path"] is None:
+def log_file(cond):
+    if LOG["path"] is not None:
+        return LOG["path"]
+    if LOG["dir"] is not None:
+        return LOG["dir"] / f"{cond}_{LOG['participant']}.jsonl"
+    return None
+
+
+def save_room(img, cond="roomtrace"):
+    """Study: keep every room the participant accepts (<log>_rooms/stepNN.png) and the latest as <log>_final.png,
+    for the blind final-room pick."""
+    path = log_file(cond)
+    if path is None or img is None:
         return
-    with open(LOG["path"], "a", encoding="utf-8") as f:
+    d = path.with_name(path.stem + "_rooms")
+    d.mkdir(parents=True, exist_ok=True)
+    img.save(d / f"step{len(list(d.glob('step*.png'))):02d}.png")
+    img.save(path.with_name(path.stem + "_final.png"))
+
+
+def log_event(kind, cond="roomtrace", **kw):
+    path = log_file(cond)
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps({"t": round(time.time(), 2), "event": kind, **kw}, ensure_ascii=False) + "\n")
 
 
@@ -297,7 +320,7 @@ def transfer_light(gen, base, box_px, radius=None):
     return Image.composite(gen, out, mask.filter(ImageFilter.GaussianBlur(pad / 2)))
 
 
-def direct_edit(base, instruction):
+def direct_edit(base, instruction, n=1):
     """Baseline (direct prompting): the user's sentence on the whole image through the model's standard i2i
     upsampler. No box, zoom, mask, relight transfer or shadow instruction; nothing is restored."""
     W, H = base.size
@@ -305,8 +328,9 @@ def direct_edit(base, instruction):
     text = ("Reference images follow in order (the first image, the second image, ...).\n"
             f"User request: {instruction}\nOutput the caption.")
     cap = chat(M["pup_proc"], M["pup"], M["sp"]["i2i"], [{"type": "image", "image": img}, {"type": "text", "text": text}], 3584)
-    out = M["pipe"](prompt=cap, image=img, generator=torch.Generator().manual_seed(SEED), output="images")[0]
-    return out.resize((W, H), Image.LANCZOS)
+    outs = [M["pipe"](prompt=cap, image=img, generator=torch.Generator().manual_seed(SEED + k), output="images")[0]
+            .resize((W, H), Image.LANCZOS) for k in range(n)]
+    return outs[0] if n == 1 else outs
 
 
 def lamp_falloff(box_px, size, radius):
@@ -448,7 +472,7 @@ def generate(base, marks, last_box, obj, chip, words, profile):
     if not (obj or "").strip():
         raise gr.Error("Type the object's name (e.g. chair, desk lamp).")
     if ADD_REMOVE.search(obj):
-        raise gr.Error("Type only the object's name (e.g. desk lamp). RoomTrace changes one attribute of an "
+        raise gr.Error("Type only the object's name (e.g. desk lamp). This tool changes one attribute of an "
                        "object that is already there; it does not add or remove objects.")
     if (box_px[2] - box_px[0]) < 16 or (box_px[3] - box_px[1]) < 16:
         raise gr.Error("That mark is too small. Circle the whole object.")
@@ -513,6 +537,8 @@ def choose(which, note, a, b, pending, profile, base):
     elif which == "B":
         base = b
     log_event("choose", obj=obj, choice=choice, note=note or "", recorded=item)
+    if which != "N":
+        save_room(base)
     room = gr.skip() if which == "N" else base   # Neither: the room is unchanged
     return profile, to_rows(profile), base, room, "", None, None, {}, "", \
         f"Recorded: {item['object']} / {item['attribute']} → {item['value']} ({item['stance']}, {item['confidence']})"
@@ -533,9 +559,42 @@ def edit_profile(df):
     return out
 
 
-START = Image.open(ROOT / "assets" / "room.jpg").convert("RGB").resize((1024, 576))
-with gr.Blocks(title="RoomTrace demo") as demo:
-    gr.Markdown("## RoomTrace demo\nCircle an object, name it, optionally say what bothers you, then compare two variants that each change **one** attribute.")
+# --room / --tool are read here because the UIs below are built at import time (they are repeated in __main__ for --help)
+_pre = argparse.ArgumentParser(add_help=False)
+_pre.add_argument("--room", default="room")
+_pre.add_argument("--tool", default="")
+_PRE = _pre.parse_known_args()[0]
+ROOM_FILE = Path(_PRE.room) if Path(_PRE.room).suffix else ROOT / "assets" / f"{_PRE.room}.jpg"
+START = Image.open(ROOM_FILE).convert("RGB").resize((1024, 576))
+# The study shows the conditions only as "Tool A" / "Tool B" so participants cannot tell which one is ours.
+TITLE = f"Tool {_PRE.tool}" if _PRE.tool else "Room editor"
+HEAD = {"roomtrace": TITLE, "baseline": TITLE}   # --study sets Tool B / Tool A
+
+
+def page_load(cond, request: gr.Request):
+    """Each page load starts a fresh session; ?room=<name in assets/> picks the room, ?p=<id> the participant."""
+    q = dict(request.query_params) if request is not None else {}
+    room = q.get("room", "")
+    img = START
+    if re.fullmatch(r"[a-z0-9_]+", room) and (ROOT / "assets" / f"{room}.jpg").exists():
+        img = Image.open(ROOT / "assets" / f"{room}.jpg").convert("RGB").resize((1024, 576))
+    if re.fullmatch(r"[A-Za-z0-9_-]+", q.get("p", "")):
+        LOG["participant"] = q["p"]
+    log_event("load", cond=cond, room=room or str(ROOM_FILE.stem))
+    save_room(img, cond=cond)
+    return img, img, f"## {HEAD[cond]}"
+
+
+def rt_load(request: gr.Request):
+    return page_load("roomtrace", request)
+
+
+def bl_load(request: gr.Request):
+    return page_load("baseline", request)
+
+with gr.Blocks(title=TITLE) as demo:
+    head_rt = gr.Markdown(f"## {TITLE}")
+    gr.Markdown("Circle an object, name it, optionally say what bothers you, then compare two variants that each change **one** attribute.")
     base, profile, pending = gr.State(START), gr.State([]), gr.State({})
     last_box = gr.State(None)
     with gr.Row():
@@ -545,7 +604,7 @@ with gr.Blocks(title="RoomTrace demo") as demo:
                               type="pil", interactive=False, elem_id="room", buttons=[])
             marks = gr.Textbox(elem_id="marks", container=False, show_label=False)
             with gr.Row():
-                status = gr.Markdown("Drag over the object you want to change (a rough circle is enough).")
+                status = gr.Markdown(elem_id="status", value="Drag over the object you want to change (a rough circle is enough).")
                 clear = gr.Button("Clear marks", size="sm", scale=0)
             with gr.Row():
                 obj = gr.Textbox(label="Object in the box", placeholder="e.g. bed, chair, desk lamp, or 'room lighting'", scale=3)
@@ -553,13 +612,13 @@ with gr.Blocks(title="RoomTrace demo") as demo:
             chip = gr.Radio(COMPLAINTS, value=COMPLAINTS[0], label="What bothers you about it? (optional)")
             words = gr.Textbox(label="…or in your own words (optional)", placeholder="e.g. it feels cramped")
         with gr.Column(scale=2):
-            prof = gr.Dataframe(headers=COLS, label="Taste profile (AI estimate, editable)", interactive=True,
+            prof = gr.Dataframe(elem_id="prof", headers=COLS, label="Taste profile (AI estimate, editable)", interactive=True,
                                 col_count=(len(COLS), "fixed"), wrap=True)
-            last = gr.Markdown()
-    info = gr.Markdown()
+            last = gr.Markdown(elem_id="last")
+    info = gr.Markdown(elem_id="info")
     with gr.Row():
-        img_a = gr.Image(label="A", interactive=False, type="pil")
-        img_b = gr.Image(label="B", interactive=False, type="pil")
+        img_a = gr.Image(label="A", interactive=False, type="pil", elem_id="img_a")
+        img_b = gr.Image(label="B", interactive=False, type="pil", elem_id="img_b")
     note = gr.Textbox(label="Anything else? (optional)", placeholder="e.g. the grey looks too heavy")
     with gr.Row():
         pa, pb, pn = gr.Button("I prefer A"), gr.Button("I prefer B"), gr.Button("Neither")
@@ -573,69 +632,101 @@ with gr.Blocks(title="RoomTrace demo") as demo:
             lambda: "Updated. Circle the next object (or press Generate again to reuse the previous circle).",
             None, status)
     prof.input(edit_profile, [prof], [profile])
+    demo.load(rt_load, None, [base, canvas, head_rt])
 
 # ---------------------------------------------------------------- baseline condition (direct prompting)
 def bl_generate(cur, instr):
     if not (instr or "").strip():
         raise gr.Error("Describe the change you want first.")
     t = time.time()
-    out = direct_edit(cur, instr.strip())
-    log_event("generate", instruction=instr.strip(), latency_s=round(time.time() - t, 1))
-    return out, f"Generated in {time.time() - t:.0f} s. Keep it or discard it."
+    r1, r2 = direct_edit(cur, instr.strip(), n=2)   # same caption, two seeds: as many images per round as Tool B
+    log_event("generate", cond="baseline", instruction=instr.strip(), latency_s=round(time.time() - t, 1))
+    return r1, r2, f"Generated in {time.time() - t:.0f} s. Keep one of the two results, or discard both."
 
 
-def bl_keep(cur, cand, hist):
+def bl_keep(which, cur, c1, c2, hist):
+    cand = c1 if which == 1 else c2
     if cand is None:
-        raise gr.Error("Generate an image first.")
-    log_event("keep")
-    return cand, cand, hist + [cur], None, "", "Kept. The result is now your room."
+        raise gr.Error("Generate first.")
+    log_event("keep", cond="baseline", result=which)
+    save_room(cand, cond="baseline")
+    return cand, cand, hist + [cur], None, None, "", f"Kept result {which}. It is now your room."
 
 
 def bl_discard():
-    log_event("discard")
-    return None, "Discarded."
+    log_event("discard", cond="baseline")
+    return None, None, "Discarded both."
 
 
 def bl_undo(cur, hist):
     if not hist:
         raise gr.Error("Nothing to undo.")
-    log_event("undo")
+    log_event("undo", cond="baseline")
+    save_room(hist[-1], cond="baseline")
     return hist[-1], hist[-1], hist[:-1], "Undone."
 
 
-with gr.Blocks(title="Room editor") as baseline_demo:
-    gr.Markdown("## Room editor\nDescribe in your own words what you want to change in the room, then keep or discard the result.")
+with gr.Blocks(title=TITLE) as baseline_demo:
+    head_bl = gr.Markdown(f"## {TITLE}")
+    gr.Markdown("Describe in your own words what you want to change in the room, then keep one of "
+                "the two results or discard both.")
     b_cur, b_hist = gr.State(START), gr.State([])
-    with gr.Row():
-        b_view = gr.Image(value=START, label="Current room", type="pil", interactive=False)
-        b_cand = gr.Image(label="Result", type="pil", interactive=False)
+    b_view = gr.Image(value=START, label="Current room", type="pil", interactive=False, elem_id="bview")
     with gr.Row():
         b_instr = gr.Textbox(label="What should change?", placeholder="e.g. make the chair look lighter", scale=4)
         b_go = gr.Button("Generate", variant="primary", scale=1)
+    b_info = gr.Markdown(elem_id="binfo")
     with gr.Row():
-        b_keep, b_drop, b_undo = gr.Button("Keep this"), gr.Button("Discard"), gr.Button("Undo last keep")
-    b_info = gr.Markdown()
-    b_go.click(bl_generate, [b_cur, b_instr], [b_cand, b_info])
-    b_keep.click(bl_keep, [b_cur, b_cand, b_hist], [b_cur, b_view, b_hist, b_cand, b_instr, b_info])
-    b_drop.click(bl_discard, [], [b_cand, b_info])
+        b_c1 = gr.Image(label="Result 1", type="pil", interactive=False, elem_id="res1")
+        b_c2 = gr.Image(label="Result 2", type="pil", interactive=False, elem_id="res2")
+    with gr.Row():
+        b_k1, b_k2 = gr.Button("Keep result 1"), gr.Button("Keep result 2")
+        b_drop, b_undo = gr.Button("Discard both"), gr.Button("Undo last keep")
+    b_go.click(bl_generate, [b_cur, b_instr], [b_c1, b_c2, b_info])
+    for btn, w in ((b_k1, 1), (b_k2, 2)):
+        btn.click(lambda c, x, y, h, w=w: bl_keep(w, c, x, y, h), [b_cur, b_c1, b_c2, b_hist],
+                  [b_cur, b_view, b_hist, b_c1, b_c2, b_instr, b_info])
+    b_drop.click(bl_discard, [], [b_c1, b_c2, b_info])
     b_undo.click(bl_undo, [b_cur, b_hist], [b_cur, b_view, b_hist, b_info])
+    baseline_demo.load(bl_load, None, [b_cur, b_view, head_bl])
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--baseline", action="store_true", help="study baseline: free-text whole-image editing (direct prompting)")
     ap.add_argument("--participant", default="anon", help="participant id for the study log")
+    ap.add_argument("--room", default="room", help="start room: a name in assets/ (room, room2, practice) or an image path")
+    ap.add_argument("--study", action="store_true", help="user study: Tool A (baseline) at /a, Tool B (RoomTrace) at "
+                    "/b on one server and one set of models; ?room=room2&p=P01 picks the room and participant")
+    ap.add_argument("--tool", default="", help="study label shown as the page title, e.g. A or B (hides which tool is ours)")
     ap.add_argument("--share", action="store_true", help="public *.gradio.live link (always with --auth)")
     ap.add_argument("--auth", help="user:password required to open the demo")
     args = ap.parse_args()
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
     if args.share and not auth:
         raise SystemExit("--share needs --auth user:password")
+    if args.study:
+        import uvicorn
+        from fastapi import FastAPI
+        LOG["dir"] = ROOT / "outputs" / "study_logs" / f"study_{time.strftime('%Y%m%d-%H%M%S')}"
+        LOG["dir"].mkdir(parents=True, exist_ok=True)
+        print(f"[study] logs: {LOG['dir']}", flush=True)
+        HEAD.update(roomtrace="Tool B", baseline="Tool A")
+        demo.title, baseline_demo.title = "Tool B", "Tool A"
+        load_models()
+        srv = FastAPI()
+        for blk, path in ((baseline_demo, "/a"), (demo, "/b")):
+            blk.queue(default_concurrency_limit=1)
+            srv = gr.mount_gradio_app(srv, blk, path=path, auth=auth, js=DRAW_JS, css=DRAW_CSS)
+        print(f"[study] ready: http://<node>:{args.port}/a (Tool A)  /b (Tool B)", flush=True)
+        uvicorn.run(srv, host="0.0.0.0", port=args.port)
+        raise SystemExit(0)
     cond = "baseline" if args.baseline else "roomtrace"
     (ROOT / "outputs" / "study_logs").mkdir(parents=True, exist_ok=True)
     LOG["path"] = ROOT / "outputs" / "study_logs" / f"{cond}_{args.participant}_{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
     print(f"[{cond}] study log: {LOG['path']}", flush=True)
     load_models()
-    log_event("start", condition=cond, participant=args.participant)
+    log_event("start", condition=cond, participant=args.participant, room=str(ROOM_FILE), tool=args.tool)
+    save_room(START)
     (baseline_demo if args.baseline else demo).queue(default_concurrency_limit=1).launch(
         server_name="0.0.0.0", server_port=args.port, js=DRAW_JS, css=DRAW_CSS,
                                                     share=args.share, auth=auth)

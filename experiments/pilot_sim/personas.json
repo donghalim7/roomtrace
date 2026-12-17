@@ -1,0 +1,18 @@
+[
+ {"id": "P01", "group": 1, "first": "A", "room_A": "room",  "room_B": "room2", "ai_use": "Weekly",
+  "persona": "Minji, 24, graduate student living alone in a studio. Likes calm, minimal Scandinavian rooms: pale wood, white, few objects, nothing shiny. Knows what she likes when she sees it but finds it hard to put into words."},
+ {"id": "P02", "group": 2, "first": "A", "room_A": "room2", "room_B": "room",  "ai_use": "Never",
+  "persona": "Junho, 31, office worker. Likes darker, moody, slightly industrial rooms: black metal, dark wood, leather, low warm light. Impatient with software; types short commands."},
+ {"id": "P03", "group": 3, "first": "B", "room_A": "room2", "room_B": "room",  "ai_use": "Once or twice",
+  "persona": "Sora, 45, parent of two young children. Wants a bright, cheerful, practical room: easy-to-clean fabrics, rounded furniture, soft colours. Describes problems as feelings (\"it feels gloomy\") rather than specifics."},
+ {"id": "P04", "group": 4, "first": "B", "room_A": "room",  "room_B": "room2", "ai_use": "Monthly",
+  "persona": "David, 28, exchange student. Loves vintage mid-century furniture: teak, mustard and olive tones, brass lamps, patterned textiles. Writes fluent, detailed descriptions."},
+ {"id": "P05", "group": 1, "first": "A", "room_A": "room",  "room_B": "room2", "ai_use": "Weekly",
+  "persona": "Yuna, 22, undergraduate. Wants a cozy pastel 'cafe' look: cream, soft pink and sage, rounded shapes, warm fairy-light glow. Uses vague words like 'cuter' or 'softer'."},
+ {"id": "P06", "group": 2, "first": "A", "room_A": "room2", "room_B": "room",  "ai_use": "Monthly",
+  "persona": "Hyunwoo, 38, architect. Prefers Japandi: natural oak and linen, muted earth tones, low furniture, no clutter. Can name materials and colours precisely and is critical of unrealistic images."},
+ {"id": "P07", "group": 3, "first": "B", "room_A": "room2", "room_B": "room",  "ai_use": "Never",
+  "persona": "Eunji, 60, retired teacher. Likes classic, warm, traditional rooms: rich wood, cream fabrics, fabric lampshades. Not confident with technology and unsure how to phrase requests to a computer."},
+ {"id": "P08", "group": 4, "first": "B", "room_A": "room",  "room_B": "room2", "ai_use": "Weekly",
+  "persona": "Taeyang, 26, software developer and gamer. Likes bold modern rooms: saturated accent colours (teal, orange), sleek forms, cool white or coloured light. Experiments a lot and wants to try many options quickly."}
+]

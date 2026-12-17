@@ -35,6 +35,8 @@ export ROOMTRACE_PYTHON
 
 # Gated models (FLUX 3 Klein): token from file, never printed. Do not set HF_HUB_OFFLINE.
 HF_TOKEN_FILE="${HF_TOKEN_FILE:-/sjw_alinlab3/home/hyeonmo/project/wan2/hf.txt}"
+# another account must bring its own token (FLUX licence accepted on that HF account), never borrow this default
+[ -O "$HF_TOKEN_FILE" ] || { echo "FATAL $HF_TOKEN_FILE is not yours: set HF_TOKEN_FILE to your own token file"; exit 1; }
 [ -r "$HF_TOKEN_FILE" ] || { echo "FATAL HF token file not readable: HF_TOKEN_FILE"; exit 1; }
 HF_TOKEN="$(tr -d '[:space:]' < "$HF_TOKEN_FILE")"; export HF_TOKEN
 unset HF_HUB_OFFLINE

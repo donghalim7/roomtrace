@@ -23,7 +23,10 @@ tools/
   capture_demo.py     high-DPI screenshots of two demo rounds
   api_check.py        call /generate through gradio_client and save A/B
 scripts/slurm/        kakao cluster submission (bundle-sbatch): submit.sh, env.sh, sbatch_*.sh
-assets/room.jpg       example room photo
+assets/room.jpg       example room photo (study room 1; room2.jpg and practice.jpg come from tools/make_rooms.py)
+tools/make_rooms.py   generate candidate study rooms with FLUX 3 Klein text-to-image
+tools/sim_driver.py   headless-browser daemon that simulated pilot participants drive one command at a time
+experiments/pilot_sim/  LLM-persona pilot of the study protocol (personas, brief, blind pick, analysis); not study data
 docs/images/          result figures
 ```
 
@@ -70,6 +73,21 @@ scripts/slurm/submit.sh exp [tests bbox pup qwen]            # 1 GPU; default ru
 Do not set `MODEL_OUTPUT_DIR` yourself: `bundle-sbatch` sets it to `<bundle>/code-output` and refuses a submission that already has it. Logs go to `<bundle>/logs/slurm.out`. The jobs use the conda env `roomtrace` (or `ROOMTRACE_PYTHON=/path/to/python`) and read the HF token from `HF_TOKEN_FILE`.
 
 Use: circle or paint over one object, type its name, optionally pick or type a complaint, press **Generate A / B** (about 50–90 s), then choose. After a choice the room updates at once; circle the next object.
+
+### User study
+
+Each participant uses both conditions; the page title shows only `--tool A|B`, so nothing says which one is ours.
+
+```bash
+ROOMTRACE_AUTH=user:password scripts/slurm/submit.sh app --tool B --room room2 --participant P03 --share   # RoomTrace
+ROOMTRACE_AUTH=user:password scripts/slurm/submit.sh app --baseline --tool A --room room --participant P03 --share   # direct prompting
+```
+
+One server for both tools (models load once): `scripts/slurm/submit.sh app --study` serves Tool A (baseline) at `/a` and Tool B at `/b`; the room and participant come from the URL, e.g. `http://<node>:7860/b/?room=room2&p=P03`, and logs go to `outputs/study_logs/study_<time>/<condition>_<participant>.jsonl`. On first start it generates `assets/room2.jpg` and `assets/practice.jpg` if they are missing. Another account needs its own HF token with the FLUX licences accepted: `HF_TOKEN_FILE=/path/to/token scripts/slurm/submit.sh app --study`.
+
+- `--baseline`: the user's sentence edits the whole image; each Generate gives two results (same caption, two seeds), so both conditions show two images per round. Keep one, discard both, or undo.
+- `--room`: `room`, `room2`, `practice` (files in `assets/`) or an image path.
+- Log: `outputs/study_logs/<condition>_<participant>_<time>.jsonl` (events with timestamps and generation latency, so active time = session time − Σ latency). Every accepted room is saved to `…_rooms/stepNN.png` and the latest to `…_final.png` for the blind final-room pick.
 
 Experiments (one GPU each is enough; run `run_tests.py` before `run_profile_llm.py`):
 
