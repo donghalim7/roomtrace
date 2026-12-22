@@ -8,16 +8,16 @@ from pathlib import Path
 out, logs = Path(sys.argv[1]), Path(sys.argv[2])
 ans = {p.parent.name: json.loads(p.read_text()) for p in sorted(out.glob("P*/answers.json"))}
 pids = sorted(ans)
-# Items v3 (2026-12-17): scope of the change is measured directly (3-6), plus pixel change outside the declared target.
-CONS = {"Ease of expressing (1-2)": (0, 1), "Scope: only the intended part changed (3-4)": (2, 3),
-        "Predictability & control (5-6)": (4, 5), "Intent match & understanding (7-8)": (6, 7),
-        "Preference discovery (9-10)": (8, 9)}
-SINGLE = {"Usefulness (11)": 10, "Intention to use (12)": 11, "Final room fits taste (13)": 12}
+# Items v4 (2026-12-20): one page of check boxes, 7 items per tool. Scope is also measured as the pixel change
+# outside the declared target; the final-room fit is the blind pick, intention the would-use question.
+CONS = {"Ease of expressing (1-2)": (0, 1), "Scope: only the intended part changed (3)": (2, 2),
+        "Predictability & control (4-5)": (3, 4), "Preference discovery (6)": (5, 5), "Usefulness (7)": (6, 6)}
+SINGLE = {}
 
 
 def mean2(items, i, j):
     """Mean of two items; item j may be null (e.g. item 8 after a single generation)."""
-    v = [items[k] for k in (i, j) if items[k] is not None]
+    v = [items[k] for k in sorted({i, j}) if items[k] is not None]
     return sum(v) / len(v)
 
 
@@ -68,7 +68,7 @@ for name, (i, j) in CONS.items():
     a = [mean2(ans[p]["A"]["items"], i, j) for p in pids]
     b = [mean2(ans[p]["B"]["items"], i, j) for p in pids]
     pv, _ = wilcoxon_exact([y - x for x, y in zip(a, b)])
-    full = [p for p in pids if None not in (ans[p]["A"]["items"][j], ans[p]["B"]["items"][j])]
+    full = [] if i == j else [p for p in pids if None not in (ans[p]["A"]["items"][j], ans[p]["B"]["items"][j])]
     al = cronbach([[ans[p]["A"]["items"][i], ans[p]["A"]["items"][j]] for p in full]) if full else float("nan")
     bl = cronbach([[ans[p]["B"]["items"][i], ans[p]["B"]["items"][j]] for p in full]) if full else float("nan")
     rows.append([name, q(a), q(b), st.median([y - x for x, y in zip(a, b)]), pv, al, bl]); ps.append(pv)
@@ -82,8 +82,6 @@ L.append("\nDescriptive:\n")
 for name, i in SINGLE.items():
     a = [ans[p]["A"]["items"][i] for p in pids]; b = [ans[p]["B"]["items"][i] for p in pids]
     L.append(f"- {name}: A {q(a)}, B {q(b)}")
-pb = [(ans[p]["B"].get("pB1"), ans[p]["B"].get("pB2")) for p in pids]
-L.append(f"- Taste summary accurate (Tool B): {[x[0] for x in pb]}; overconfident: {[x[1] for x in pb]}")
 picks = []
 for p in pids:
     key = json.loads((out / f".{p}_blind_key.json").read_text()) if (out / f".{p}_blind_key.json").exists() else None
@@ -122,7 +120,7 @@ for p in pids:
     for tool in ("A", "B"):
         for g in ans[p][tool].get("generations", []):
             box, b0, b1 = g.get("target_box"), g.get("before"), g.get("after")
-            unasked = len(g.get("unasked_changes") or [])
+            unasked = len(g.get("unasked_changes") or []) or "–"
             if not (box and b0 and b1 and Path(b0).exists() and Path(b1).exists()):
                 L.append(f"| {p} | {tool} | {box} | – | – | {unasked} |"); continue
             x = np.asarray(Image.open(b0).convert("RGB").resize((1024, 576)), dtype=np.float32)
@@ -136,8 +134,8 @@ for p in pids:
 for tool in ("A", "B"):
     if scope[tool]:
         L.append(f"\nTool {tool}: median pixel change outside the target {st.median(scope[tool]):.1f} (0–255 scale, n={len(scope[tool])})")
-L.append("\nAs prescribed for n ≤ 12: Wilcoxon signed-rank on the five constructs with Holm correction; items 11–13, "
-         "blind pick and active time descriptive. These are LLM-simulated participants: use only to debug the "
+L.append("\nAs prescribed for n ≤ 12: Wilcoxon signed-rank on the five constructs with Holm correction; "
+         "blind pick, would-use and active time descriptive. These are LLM-simulated participants: use only to debug the "
          "protocol, never as study evidence.")
 txt = "\n".join(L)
 (out / "summary.md").write_text(txt)

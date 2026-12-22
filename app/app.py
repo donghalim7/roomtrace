@@ -656,6 +656,9 @@ with gr.Blocks(title=TITLE) as demo:
             lambda: "Updated. Circle the next object (or press Generate again to reuse the previous circle).",
             None, status)
     prof.input(edit_profile, [prof, profile], [profile])
+    # typed words replace the preset complaint: clear the radio while typing, clear the text when a preset is picked
+    words.input(None, [words], [chip], js="(w) => (w && w.trim()) ? null : '(nothing specific)'")
+    chip.input(None, [chip], [words], js="(c) => ''")
     demo.load(rt_load, None, [base, canvas, head_rt])
 
 # ---------------------------------------------------------------- baseline condition (direct prompting)
