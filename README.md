@@ -70,7 +70,7 @@ scripts/slurm/submit.sh app [--share --auth user:password]   # 2 GPUs; log path 
 scripts/slurm/submit.sh exp [tests bbox pup qwen]            # 1 GPU; default runs all four in order
 ```
 
-Do not set `MODEL_OUTPUT_DIR` yourself: `bundle-sbatch` sets it to `<bundle>/code-output` and refuses a submission that already has it. Logs go to `<bundle>/logs/slurm.out`. The jobs use the conda env `roomtrace` (or `ROOMTRACE_PYTHON=/path/to/python`) and read the HF token from `HF_TOKEN_FILE`.
+Do not set `MODEL_OUTPUT_DIR` yourself: `bundle-sbatch` sets it to `<bundle>/code-output` and refuses a submission that already has it. Logs go to `<bundle>/logs/slurm.out`. The jobs use the conda env `roomtrace` (or `ROOMTRACE_PYTHON=/path/to/python`) and read the HF token from `HF_TOKEN_FILE` (default `~/.cache/huggingface/token`).
 
 Use: circle or paint over one object, type its name, optionally pick or type a complaint, press **Generate A / B** (about 50–90 s), then choose. After a choice the room updates at once; circle the next object.
 
